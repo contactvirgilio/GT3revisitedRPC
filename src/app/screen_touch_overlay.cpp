@@ -249,7 +249,7 @@ struct WindowSpace {
     bool logical = false; // a letterboxed logical presentation is set
     int lw = 0, lh = 0;
     SDL_RendererLogicalPresentation mode = SDL_LOGICAL_PRESENTATION_DISABLED;
-    float k = 1, ox = 0, oy = 0; // window units per UI unit; UI (0, 0) drawn at (ox, oy)
+    float k = 1, ky = 1, ox = 0, oy = 0; // window units per UI unit (ky: vertical); UI (0, 0) at (ox, oy)
     bool screen = false;
     float x0 = 0, y0 = 0, x1 = 0, y1 = 0; // window corners, UI units
     bool insets = false;
@@ -263,7 +263,8 @@ WindowSpace window_space(SDL_Renderer* r, const SDL_FRect& safe_window) {
                 w.lw > 0 && SDL_GetRenderLogicalPresentationRect(r, &lr) && lr.w > 0;
     if (!w.logical) return w;
     w.k = lr.w / float(w.lw);
-    w.ox = lr.x / w.k, w.oy = lr.y / w.k;
+    w.ky = w.lh > 0 && lr.h > 0 ? lr.h / float(w.lh) : w.k; // differs from k when stretched
+    w.ox = lr.x / w.k, w.oy = lr.y / w.ky;
     // Window corners in UI units: the same mapping touch events go through.
     int ww = 0, wh = 0;
     if (SDL_Window* win = SDL_GetRenderWindow(r); win && SDL_GetWindowSize(win, &ww, &wh) &&
@@ -306,7 +307,7 @@ namespace {
 template <class F> void with_whole_window(SDL_Renderer* r, const WindowSpace& w, F&& draw) {
     if (w.logical) {
         SDL_SetRenderLogicalPresentation(r, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED);
-        SDL_SetRenderScale(r, w.k, w.k);
+        SDL_SetRenderScale(r, w.k, w.ky);
     }
     clip_to_whole_window(r);
     draw(w.ox, w.oy);

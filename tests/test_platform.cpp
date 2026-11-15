@@ -122,14 +122,17 @@ TEST(platform_aspect) {
     CHECK(platform::parse_aspect("16:9") == Aspect::Wide);
     CHECK(platform::parse_aspect(" 4:3 ") == Aspect::Classic);
     CHECK(platform::parse_aspect("fill") == Aspect::Fill);
+    CHECK(platform::parse_aspect("stretch") == Aspect::Stretch);
     CHECK(platform::parse_aspect("") == Aspect::Wide);
     CHECK(platform::parse_aspect("21:9") == Aspect::Wide);
-    for (Aspect a : {Aspect::Wide, Aspect::Classic, Aspect::Fill})
+    for (Aspect a : {Aspect::Wide, Aspect::Classic, Aspect::Fill, Aspect::Stretch})
         CHECK(platform::parse_aspect(platform::aspect_value(a)) == a);
     // 16:9 and 4:3 keep their width in any window.
     CHECK(platform::game_width(Aspect::Wide, 2400, 1080) == 640);
     CHECK(platform::game_width(Aspect::Classic, 2400, 1080) == 480);
     CHECK(platform::game_width(Aspect::Classic, 1024, 768) == 480);
+    CHECK(platform::game_width(Aspect::Stretch, 1240, 1080) == 480); // stretched, not wider
+
     // Fill: the window's shape, 360 tall; never narrower than 4:3.
     CHECK(platform::game_width(Aspect::Fill, 3840, 2160) == 640);
     CHECK(platform::game_width(Aspect::Fill, 2400, 1080) == 800); // 20:9 phone

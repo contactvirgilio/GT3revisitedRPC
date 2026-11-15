@@ -12,14 +12,16 @@ namespace gt3r::platform {
 //    without the 16:9 push.
 //  - Fill: the window's own shape (never narrower than 4:3): the 16:9 rules, the push
 //    reaching the window's sides.
-enum class Aspect { Wide, Classic, Fill };
+//  - Stretch: the 4:3 picture (as Classic) stretched to the whole window, no bars. For screens
+//    near 4:3 (the Retroid Pocket Classic's 1240x1080): a little out of shape, nothing unused.
+enum class Aspect { Wide, Classic, Fill, Stretch };
 
 constexpr int kGameHeight = 360;
 constexpr int kWideWidth = 640;    // 16:9
 constexpr int kClassicWidth = 480; // 4:3
 constexpr int kMaxFillWidth = 1440; // 4:1, past 32:9
 
-// "16:9" (or anything unknown), "4:3", "fill".
+// "16:9" (or anything unknown), "4:3", "fill", "stretch".
 Aspect parse_aspect(std::string_view value);
 const char* aspect_value(Aspect a);
 

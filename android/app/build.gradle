@@ -31,7 +31,7 @@ android {
     ndkVersion '27.0.12077973'
 
     defaultConfig {
-        applicationId 'org.gt3revisited.gt3r'
+        applicationId 'org.gt3revisited.gt3r.stretch' // beside the official app, not over it
         minSdk 24
         targetSdk 35
         versionCode gt3rVersion[0] * 10000 + gt3rVersion[1] * 100 + gt3rVersion[2]

@@ -593,8 +593,9 @@ private:
         if (!vr)
             choice("Aspect ratio",
                    "The shape of the game's picture. 4:3: like on a 4:3 TV. Fill screen: races use the whole "
-                   "screen; menus and movies stay 4:3.",
-                   {"16:9", "4:3", "Fill screen"}, int(app.aspect()),
+                   "screen; menus and movies stay 4:3. Stretch: the 4:3 picture stretched to the whole "
+                   "screen, no bars.",
+                   {"16:9", "4:3", "Fill screen", "Stretch"}, int(app.aspect()),
                    [a](int i) { a->set_aspect(platform::Aspect(i)); });
 
         // [video] gamma (App::set_gamma), and a row back to 1 while it is not.

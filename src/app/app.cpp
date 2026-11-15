@@ -1065,8 +1065,11 @@ void App::layout_ui(bool adaptive, bool game) {
     if (!adaptive || pw < 160 || ph < 90 || ww <= 0 || wh <= 0) {
         // The game area (Screen::follows_aspect): 640, 480 or the window's shape x 360.
         const int w = game ? platform::game_width(aspect(), pw, ph) : Ui::kWidth, h = Ui::kHeight;
-        if (cur_w != w || cur_h != h || cur_mode != SDL_LOGICAL_PRESENTATION_LETTERBOX)
-            SDL_SetRenderLogicalPresentation(renderer_, w, h, SDL_LOGICAL_PRESENTATION_LETTERBOX);
+        // Stretch: the game area across the whole window (SDL maps touches and clicks the same way).
+        const SDL_RendererLogicalPresentation want =
+            game && aspect() == platform::Aspect::Stretch ? SDL_LOGICAL_PRESENTATION_STRETCH
+                                                          : SDL_LOGICAL_PRESENTATION_LETTERBOX;
+        if (cur_w != w || cur_h != h || cur_mode != want) SDL_SetRenderLogicalPresentation(renderer_, w, h, want);
         if (ui_) ui_->set_layout(float(w), float(h), {0, 0, float(w), float(h)}, touch_ui_);
         touch_.controls().set_game_area(float(w), float(h)); // before the screen asks for its safe area
         return;
