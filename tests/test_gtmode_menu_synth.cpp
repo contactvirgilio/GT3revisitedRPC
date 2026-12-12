@@ -7,6 +7,7 @@
 #include "gtmode_synth.h"
 
 #include "game/gt_mode_menu.h"
+#include "game/gt_parts.h"
 #include "game/gt_save.h"
 #include "game/gt_setting.h"
 #include "game/prize_count_up.h"
@@ -254,6 +255,24 @@ TEST(gtmode_synth_world_loads) {
     CHECK(d.prize_prefix == "Prize");
 }
 
+// Public issue 620: GT3's tuned test never counts the tires. A stock car on other tires is still
+// a normal car; any other part off the stock one still makes it tuned.
+TEST(gtmode_synth_tires_never_tuned) {
+    World world;
+    auto data = std::make_shared<game::GtData>();
+    CHECK(data->load(world.read));
+    const data::Car* coupe = data->db.car(w::kCoupe);
+    CHECK(coupe != nullptr);
+    if (!coupe) return;
+    std::array<u64, 27> parts = coupe->parts;
+    CHECK(!game::GtMode::tuned(data->db, w::kCoupe, parts));
+    parts[size_t(game::part_slot(int(data::TableId::FrontTire)))] = 0x1234;
+    parts[size_t(game::part_slot(int(data::TableId::RearTire)))] = 0x5678;
+    CHECK(!game::GtMode::tuned(data->db, w::kCoupe, parts));
+    parts[size_t(game::part_slot(int(data::TableId::Muffler)))] = 0x9ABC;
+    CHECK(game::GtMode::tuned(data->db, w::kCoupe, parts));
+}
+
 // The game config's sums come from the disc: a game config without one of them is refused (the
 // program has no fallback), whatever the others hold; in Japanese they are x100.
 TEST(gtmode_synth_game_config_sums) {
@@ -282,10 +301,11 @@ TEST(gtmode_synth_game_config_sums) {
     CHECK(jp.prize_prefix == "\xBE\xDE\xB6\xE2"); // the Japanese pool of the realtime text
 }
 
-// The dealer region pages leave out the Opel button in British English, the Vauxhall one in
-// the other languages (docs/dev/GT_MODE.md "Language"); other pages list every item.
+// The dealer region pages list both the Opel and the Vauxhall button in the European languages
+// (issue 633) and leave out Vauxhall in US English (docs/dev/GT_MODE.md "Language"); other
+// pages list every item.
 TEST(gtmode_synth_dealer_buttons_by_language) {
-    for (const char* lang : {"US", "BR"}) {
+    for (const char* lang : {"US", "BR", "GR"}) {
         World world;
         FileReader read = [&world, lang](const std::string& p) -> std::optional<Bytes> {
             if (p == Vfs::kLanguageFile) return Bytes(lang, lang + 2);
@@ -296,8 +316,8 @@ TEST(gtmode_synth_dealer_buttons_by_language) {
         const GtModeHooks& h = gt_mode_hooks();
         menu::MblItem opel, vauxhall;
         opel.name = "opel", vauxhall.name = "vauxhall";
-        const bool br = std::string(lang) == "BR";
-        CHECK(h.listed("cd/cd_ger", opel) == !br && h.listed("cd/cd_eng", vauxhall) == br);
+        const bool europe = std::string(lang) != "US";
+        CHECK(h.listed("cd/cd_ger", opel) && h.listed("cd/cd_eng", vauxhall) == europe);
         CHECK(h.listed("hm/hm", opel) && h.listed("hm/hm", vauxhall));
     }
 }
@@ -922,7 +942,7 @@ TEST(gtmode_synth_garage) {
     choose(f, "hm_gr");
     CHECK(page(f) == "hm/hm_gr");
     // Rows in the "menu_garage" window (y up: from its top at 400, 24 apart: the 20-unit rows
-    // and GT3's button list gap of 4), date order, the cursor row in the template's focused look;
+    // and GT3's ButtonList gap of 4), date order, the cursor row in the template's focused look;
     // the MAKE column; the ride car's mark.
     auto rows = [&] {
         std::vector<std::pair<std::string, menu::ElementDraw>> out;
@@ -983,7 +1003,7 @@ TEST(gtmode_synth_garage) {
     CHECK(page(f) == "00cmn/not_for_sell" && gt.state().garage.size() == 2);
 }
 
-// The garage list as GT3's vertical button list (menus §4.6, §9.7; gt_mode §5, §19): the 20-unit
+// The garage list as GT3's vertical ButtonList (menus §4.6, §9.7; gt_mode §5, §19): the 20-unit
 // rows 24 apart from the
 // window's top; a list that fits stays there, with no scroll bar at all (track included); a
 // longer one keeps the cursor row centred, held at the window's top and bottom near the ends,
@@ -1167,7 +1187,7 @@ TEST(gtmode_synth_tune_shop) {
     choose(f, "muf_sports");
     CHECK(page(f) == "ts/already_you_have");
     // A part the ride car cannot take (the wagon has no muffler record): no price, and AFTER
-    // shows dashes.
+    // shows dashes (0x11CF08).
     const int wagon = gt.add_prize_car(w::kWagon, -1, "test");
     CHECK(wagon >= 0);
     gt.ride(wagon);
@@ -1350,7 +1370,7 @@ TEST(gtmode_synth_race_and_prizes) {
             CHECK(*rows[1].text == "Synthetic Wagon Touring" && box_is(rows[1], 60, 276, 300, 20));
             CHECK(rows[0].element == &f.controller()->items()[0].element->alt[0]); // the cursor row
         }
-        // (Rows 24 apart from the window's top, GT3's vertical button list; the list fits: no
+        // (Rows 24 apart from the window's top, GT3's vertical ButtonList; the list fits: no
         // scroll bar, track included.)
         CHECK(draws_named(f, "scroll_bar").empty() && draws_named(f, "pinch").empty());
     }
@@ -2309,6 +2329,27 @@ void enter_arcade(GameFlow& f) {
 
 } // namespace
 
+// The menu screen covers its picture with black on the tick before a switch loads what follows
+// (menus §6): GameFlow::switch_due is true on that tick, and on no other.
+TEST(gtmode_synth_switch_due) {
+    World world;
+    GameFlow f(world.read, "US");
+    CHECK(start_title(f) != nullptr);
+    if (!f.controller()) return;
+    CHECK(!f.switch_due() && f.controller()->set_focus("arcade"));
+    f.tick(key_bit(MenuKey::Confirm));
+    for (int i = 0; i < 120 && !f.switching(); ++i) f.tick(0);
+    CHECK(f.switching() && !f.switch_due());
+    int due = 0;
+    for (int i = 0; i < 120 && f.switching(); ++i) {
+        const bool now = f.switch_due();
+        f.tick(0);
+        CHECK(f.switching() != now);
+        due += now;
+    }
+    CHECK(due == 1 && f.control() == "arcade" && !f.switch_due());
+}
+
 // Arcade (GameFlow's arcade control with the GT-mode hooks): Single Race through the
 // level page and the code-drawn pickers (open courses, class refusals, the car's paints
 // and the AT / MT, RACING / DRIFT steps), the request, the result's cup and progress, and
@@ -2365,8 +2406,38 @@ TEST(gtmode_synth_arcade_single_race) {
     CHECK(f.car_paint() == 1 && text_named(f, "color_name") == "Ember Red");
     press(f, MenuKey::Down);
     CHECK(f.car_paint() == 1);
+    // GT3's Blur2D only while a step is open.
+    auto blur_draw = [&](size_t* at = nullptr) -> const menu::ElementDraw* {
+        const std::vector<menu::ElementDraw> list = f.draw_list();
+        static menu::ElementDraw found;
+        for (size_t i = 0; i < list.size(); ++i)
+            if (list[i].kind == menu::ElementDraw::Kind::Blur) {
+                if (at) *at = i;
+                found = list[i];
+                return &found;
+            }
+        return nullptr;
+    };
+    CHECK(blur_draw() == nullptr);
     press(f, MenuKey::Confirm); // AUTOMATIC / MANUAL
     CHECK(f.carousel()->step == 2);
+    for (int i = 0; i < 40; ++i) f.tick(0); // the radius grows 0 -> 2 over 30 frames
+    {
+        // At the car's depth + 0.5: after the 3D car, before the step buttons (menus §9.2).
+        size_t at = 0;
+        const menu::ElementDraw* b = blur_draw(&at);
+        CHECK(b && b->level == 2.0f);
+        const std::vector<menu::ElementDraw> list = f.draw_list();
+        const std::vector<menu::ElementDraw> car = draws_named(f, "car");
+        CHECK(b && car.size() == 1 && b->z == car[0].z + 0.5f);
+        bool car_before = false, buttons_after = false;
+        for (size_t i = 0; i < list.size(); ++i) {
+            const std::string name = list[i].element ? list[i].element->name : "";
+            if (i < at && name == "car") car_before = true;
+            if (i > at && (name == "auto_yes" || name == "manu_no")) buttons_after = true;
+        }
+        CHECK(car_before && buttons_after);
+    }
     press(f, MenuKey::Right);
     press(f, MenuKey::Confirm); // RACING / DRIFT
     CHECK(f.carousel()->step == 3);
@@ -2408,6 +2479,11 @@ TEST(gtmode_synth_arcade_single_race) {
     press(f, MenuKey::Cancel);
     settle(f);
     CHECK(f.control() == "gt_mode" && page(f) == "root" && f.controller()->focus() == 0);
+    // Time Trial drives its car in the car's first paint, not the one picked for the race above (public issue 364).
+    CHECK(f.car_paint() == 1);
+    enter_arcade(f);
+    choose(f, "time_trial");
+    CHECK(f.car_paint() == 0);
 }
 
 // 2 Player Battle: the course on pad 1, then both players choose class, car, AT / MT and
@@ -2780,6 +2856,20 @@ TEST(gtmode_synth_hook_branches) {
     CHECK(!h.enabled("arcade_mini", item("ok", "", "")) && !h.enabled("license_get", item("ok", "", "")));
     CHECK(!h.enabled("ar/select_ending", item("long", "go_ending_normal", "")));
     CHECK(h.enabled("ar/select_ending", item("short", "go_ending_short", "")) && h.enabled("map", item("x", "", "")));
+    {
+        // Weight reduction in order: stage 2's button needs stage 1 (goods 27) owned, stage 3's stage 2 (28).
+        auto lit = [&](const char* name) { return h.enabled("ts/ts_ot", item(name, "", "")); };
+        std::bitset<88>& owned = gt.state().ride_car()->owned;
+        const std::bitset<88> before = owned;
+        CHECK(lit("item1") && !lit("item2") && !lit("item3") && lit("item6") && lit("item7"));
+        owned.set(27);
+        CHECK(lit("item1") && lit("item2") && !lit("item3"));
+        owned.set(28);
+        CHECK(lit("item2") && lit("item3"));
+        owned.reset(27);
+        CHECK(!lit("item2") && lit("item3")); // (only the stage before counts)
+        owned = before;
+    }
     // Actions: wash (its sound plays on the next frames) and oil, wheels, codes, sorts.
     std::vector<std::string> log;
     auto action = [&](const std::string& a, const std::string& it = {}, const std::string& pg = "at/at") {

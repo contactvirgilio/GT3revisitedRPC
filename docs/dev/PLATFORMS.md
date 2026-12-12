@@ -10,7 +10,7 @@ run interactively; "unverified" means neither.
 |---|---|---|---|
 | macOS 26 arm64 | Apple clang 21 | ✅ verified | Daily development platform; full game, Metal |
 | macOS arm64 | Homebrew GCC 16 (libstdc++) | ✅ built, tests pass | `-Wall -Wextra` clean, `gt3r_tests` 0 failures |
-| Linux x86_64/arm64 (Ubuntu 24.04) | GCC 13 | ✅ built, tests pass | Docker `ubuntu:24.04` with the CI apt list; SDL 3.4.12 fetched; warning-free; ctest passes |
+| Linux x86_64/arm64 (Ubuntu 24.04) | GCC 13 | ✅ built, tests pass | Docker `ubuntu:24.04` with the CI apt list; SDL 3.4.22 fetched; warning-free; ctest passes |
 | Linux (Ubuntu 24.04) | clang 18 | ✅ built, tests pass | Same container, `CC=clang CXX=clang++` |
 | Linux desktop session | GCC 11 (Ubuntu 22.04 container) | ✅ verified | Linux Mint 22.3 (X11), Intel HD 520 (Mesa 25.2): races on Vulkan and on the OpenGL ES renderer (OpenGL ES 3.2), which also takes over when SDL_GPU fails |
 | Windows x64 | MinGW-w64 GCC 13 (cross) | ✅ built | All executables link; see below for the wine test run |
@@ -67,7 +67,10 @@ From macOS, the same build runs in Docker (`colima start`, then
 Visual Studio 2022: `cmake -S . -B build` then build `gt3r` (or open the
 folder in VS). SDL3 and zlib are fetched; the fetched SDL gets the fixes in
 `cmake/patches` (on AMD GPUs the Vulkan swapchain keeps fullscreen out of the
-driver's own exclusive mode, in which the window froze). The renderer uses Vulkan on
+driver's own exclusive mode, in which the window froze; a wheel's force effects
+last until they are stopped, not the ~30 s SDL's overflowing length came out as on some
+wheels, issues 276 and 444; a USB controller whose read fails is opened again, where SDL
+left it dead until it was unplugged). The renderer uses Vulkan on
 Windows (we ship SPIR-V and MSL only, no DXIL yet; see RENDERING.md), and on
 GPUs without Vulkan OpenGL ES 3.0: ANGLE's (Direct3D 11) when
 `-DGT3R_ANGLE_DIR=<folder>` puts its DLLs next to the game, as release
@@ -109,7 +112,7 @@ See [android/README.md](../../android/README.md). Short version:
 
 ```bash
 export JAVA_HOME=$(/usr/libexec/java_home -v 21)   # JDK 17 or 21
-android/fetch-sdl.sh                                 # SDL 3.4.12 into android/third_party/SDL
+android/fetch-sdl.sh                                 # SDL 3.4.22 into android/third_party/SDL
 cd android && ./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
@@ -264,7 +267,9 @@ gamepad keeps the touch controls hidden until the screen is touched.
 
 `GT3R_POINTER_SCRIPT` feeds a screen scripted pointer events, in UI units (640 × 360),
 routed as the VR controller's pointer is (`App::pointer_script`). It tests mouse and
-touch handling without a person at the machine, and `--shot` shows the pointer's arrow.
+touch handling without a person at the machine, and `--shot` shows the pointer's arrow. Such a run
+has no window and takes none of the player's own input ([TESTING.md](TESTING.md#scripted-runs));
+the script's `blur` and `focus` still reach the app.
 Steps are separated by `;`:
 
 | Step | Event |
@@ -310,12 +315,21 @@ system or Homebrew SDL.
 
 | Package | Contents | Build |
 |---|---|---|
-| macOS (arm64, macOS 12+) | `gt3r.app` (icon, Info.plist, `.iso` document type, ad-hoc signature), `gt3tool`, README, LICENSE, `Barlow-OFL.txt` | `cmake -S . -B build-rel -DCMAKE_BUILD_TYPE=Release -DGT3R_FETCH_SDL=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0`, build `gt3r gt3tool`, `cmake --install build-rel --prefix dist`, `ditto -c -k --keepParent` |
-| Windows x64 | `gt3r.exe` (icon resource), `gt3tool.exe`, `SDL3.dll`, ANGLE's `libEGL.dll` and `libGLESv2.dll` with `LICENSE-ANGLE.txt`, README, LICENSE, `Barlow-OFL.txt` | same with `-DGT3R_SDL_SHARED=ON -DGT3R_ANGLE_DIR=<ANGLE>` (`packaging/angle.ps1`: vcpkg's `angle` port with `packaging/vcpkg-triplets`, [RENDERING](RENDERING.md#opengl-es)); zip |
+| macOS (arm64, macOS 12+) | `gt3r.app` (icon, Info.plist, `.iso` document type, ad-hoc signature), `gt3tool`, README, LICENSE, `Barlow-OFL.txt`, `PromptFont-OFL.txt` | `cmake -S . -B build-rel -DCMAKE_BUILD_TYPE=Release -DGT3R_FETCH_SDL=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0`, build `gt3r gt3tool`, `cmake --install build-rel --prefix dist`, `ditto -c -k --keepParent` |
+| Windows x64 | `gt3r.exe` (icon resource), `gt3tool.exe`, `SDL3.dll`, ANGLE's `libEGL.dll` and `libGLESv2.dll` with `LICENSE-ANGLE.txt`, README, LICENSE, `Barlow-OFL.txt`, `PromptFont-OFL.txt` | same with `-DGT3R_SDL_SHARED=ON -DGT3R_ANGLE_DIR=<ANGLE>` (`packaging/angle.ps1`: vcpkg's `angle` port with `packaging/vcpkg-triplets`, [RENDERING](RENDERING.md#opengl-es)); zip |
 | Windows x64, PC VR | the above plus `openxr_loader.dll` with `LICENSE-OpenXR.txt` | same plus `-DGT3R_XR=ON` ([VR](VR.md)); zip |
-| Linux x86_64 | `bin/gt3r`, `bin/gt3tool`, `share/applications/gt3r.desktop`, icon, README, LICENSE, `Barlow-OFL.txt` (`share/doc/gt3r`) | same; `tar czf` (built on Ubuntu 22.04 for an older glibc) |
+| Linux x86_64 | `bin/gt3r`, `bin/gt3tool`, `share/applications/gt3r.desktop`, icon, README, LICENSE, `Barlow-OFL.txt`, `PromptFont-OFL.txt` (`share/doc/gt3r`) | same; `tar czf` (built on Ubuntu 22.04 for an older glibc) |
 | Android | `gt3r-<tag>-android.apk`, signed with the project's release key (CI secrets; [android/README.md](../../android/README.md#release-signing)) | `./gradlew assembleRelease` |
 | Meta Quest | `gt3r-<tag>-quest.apk`, the VR build, same key | `android/fetch-sdl.sh --xr`, `./gradlew assembleRelease -Pquest` ([VR](VR.md)) |
+
+Every desktop package also has `recomplauncher.json` at its top, beside `gt3r.exe` or `gt3r.app`
+(Linux: above `bin/gt3r`), copied from the repository root by job `package`. A third-party launcher
+that installs and updates the game from these releases reads it: which program starts the game, how
+the disc image is passed (`gt3r <disc image>`), the discs' serials, and the save folders under its
+data folder. Its format is `docs/recomplauncher.schema.json` in `elripalda/RecompLauncher`; under that
+launcher the game keeps all its data in `RECOMPLAUNCHER_DATA` and shows only updates online play
+needs (README, "Started from a launcher"). Change the file when the program's name, its command line, the supported
+discs or the save folders change.
 
 CI jobs `package`, `package-android` and `package-quest` build these on `v*` tags and manual
 runs (`workflow_dispatch`) and upload them as artifacts. The macOS app is

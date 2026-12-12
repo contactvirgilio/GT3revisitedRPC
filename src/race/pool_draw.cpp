@@ -49,6 +49,13 @@ std::vector<int> draw_pool(GameRandom& rng, const std::vector<bool>& unavailable
                 left = 0;
             }
         }
+        if (left == 0 && k < n && unavailable[size_t(k)]) {
+            // A repeat lands on an available entry (the original never gets here with an unavailable
+            // one: it probes forever before its pool runs out).
+            int j = k, probes = 0;
+            while (probes < n && unavailable[size_t(j)]) j = (j + 1) % n, ++probes;
+            if (probes < n) k = j;
+        }
         out.push_back(k);
     }
     return out;
@@ -67,6 +74,22 @@ std::vector<std::string> draw_opponents(const data::CarDatabase& db, const data:
     std::vector<bool> unavailable(pool.size());
     for (size_t i = 0; i < pool.size(); ++i) unavailable[i] = !pool_entry_available(db, pool[i]);
     for (int k : draw_pool(rng, unavailable, draws)) {
+        out.push_back(pool[size_t(k)]);
+        if (color_ids) color_ids->push_back(pool_color_id(ev, k));
+    }
+    return out;
+}
+
+std::vector<std::string> listed_opponents(const data::CarDatabase& db, const data::Event& ev, int count,
+                                          std::vector<u32>* color_ids) {
+    const std::vector<std::string> pool = event_pool(db, ev);
+    std::vector<std::string> out;
+    if (color_ids) color_ids->clear();
+    std::vector<int> avail;
+    for (size_t k = 0; k < pool.size(); ++k)
+        if (pool_entry_available(db, pool[k])) avail.push_back(int(k));
+    for (int i = 0; !avail.empty() && i < count; ++i) {
+        const int k = avail[size_t(i) % avail.size()];
         out.push_back(pool[size_t(k)]);
         if (color_ids) color_ids->push_back(pool_color_id(ev, k));
     }

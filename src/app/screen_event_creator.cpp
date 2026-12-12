@@ -1,18 +1,19 @@
 // Event creator: the player's own GT Mode events (public issue 275), made in the game and played
 // in GT Mode (game/data/mod_events.h, docs/MODDING.md "Adding events").
 //
-// The events are a mod of the player's, mods/my_events/: one events/<id>.ini each, and its
-// picture in pictures/<id>.png. The mod loads over whatever disc is open, like any other, so the
+// The events are a mod of the player's, mods/my_events/: one events/<id>.ini each, its picture
+// in pictures/<id>.png and its strip icon in pictures/<id>_icon.png. The mod loads over whatever disc is open, like any other, so the
 // choices the creator offers come off that disc: its courses, its cars (mod cars too) and the
 // leagues of its GT Mode race map. An event saved for a league another disc lacks goes to the
 // Custom Events league there.
 //
-// Pages: the list of the player's events; an event (title, description, picture, league, single
+// Pages: the list of the player's events; an event (title, description, picture, icon, league, single
 // races or a championship, entry rules, prizes, its opponents and its races); a race (course,
-// laps, the event's opponents or a lineup of its own); the opponents of the event (the lineup
-// every race without its own runs, and every championship round); the prizes (per place, the
-// championship bonus, a prize car). Lineups are Quick race's (app/opponent_grid.h): one to five
-// cars, each with a colour and a skill, and the player's place on the grid.
+// laps, how it starts, its tire wear, its catch-up, its grid and your place on it, the event's opponents or a lineup of its own); the opponents of
+// the event (the lineup every race without its own runs, and every championship round); the prizes
+// (per place, the championship bonus, up to four prize cars, each in a colour or a random one: two or
+// more go to GT3's roulette); a championship's points per place. A race draws up to 31 opponents from
+// its pool (repeating its cars when it has fewer), the player behind them.
 //
 // Export .zip writes the event as a mod of its own (<id>/mod.ini, events/, pictures/): the Mods
 // screen's Install from .zip takes it on another player's game.
@@ -39,8 +40,10 @@
 #include "game/gt_mode.h"
 #include "game/gt_mode_mods.h"
 #include "game/net_car.h"
+#include "race/hud.h"
 #include "game/gt_parts.h"
 #include "race/pool_draw.h"
+#include "race/results.h"
 #include "sim/car_spec.h"
 #include "sim/exact/race_inputs.h"
 #include "menu/flow/menu_set.h"
@@ -53,6 +56,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <functional>
 #include <map>
 
@@ -62,6 +66,7 @@ namespace {
 
 constexpr const char* kModId = "my_events";
 constexpr int kPictureW = 640, kPictureH = 448; // the menus' full-screen pictures
+constexpr int kIconW = 51 * 4, kIconH = 27 * 4;  // a league page's strip icons (51 x 27), kept at 4x for sharp screens
 constexpr u32 kPrizeStep = 500, kPrizeBigStep = 5000;
 constexpr int kMaxLaps = 99;
 
@@ -120,14 +125,111 @@ std::vector<u32> cover(const PngImage& src, int w, int h) {
     return out;
 }
 
+// One of an event's pictures (the full-screen picture or the strip icon): a new one not saved
+// yet, or its saved file (ModEventDef::*field, relative to the mod folder), and its preview.
+struct EventPicture {
+    int w, h;                                  // as saved
+    std::string data::ModEventDef::*field;      // where the event names it
+    const char* suffix;                        // its file: pictures/<id><suffix>.png
+
+    std::vector<u32> px;                       // a new picture (w x h), not saved yet
+    bool removed = false, tex_dirty = true;
+    std::string host;                          // its saved file
+    SDL_Texture* tex = nullptr;
+
+    EventPicture(int w_, int h_, std::string data::ModEventDef::*f, const char* sfx) : w(w_), h(h_), field(f), suffix(sfx) {}
+    EventPicture(const EventPicture&) = delete;
+    EventPicture& operator=(const EventPicture&) = delete;
+    ~EventPicture() {
+        if (tex) SDL_DestroyTexture(tex);
+    }
+
+    std::string rel(const std::string& id) const { return "pictures/" + id + suffix + ".png"; }
+    // The event opened (its saved file, under the mod folder `dir`) or a new one (dir "").
+    void open(const data::ModEventDef& ed, const std::string& dir) {
+        host = dir.empty() || (ed.*field).empty() ? std::string() : dir + "/" + ed.*field;
+        px.clear(), removed = false, tex_dirty = true;
+    }
+    std::string path(const data::ModEventDef& ed, const std::string& id) const {
+        return id.empty() || (ed.*field).empty() ? std::string() : host;
+    }
+    bool has(const data::ModEventDef& ed, const std::string& id) const {
+        return !px.empty() || (!removed && !path(ed, id).empty() && host_path_exists(path(ed, id)));
+    }
+    std::string state(const data::ModEventDef& ed, const std::string& id) const {
+        if (!px.empty()) return "New picture";
+        return has(ed, id) ? "Chosen" : "None";
+    }
+    void set(const PngImage& img) { px = cover(img, w, h), removed = false, tex_dirty = true; }
+    void remove() { px.clear(), removed = true, tex_dirty = true; }
+
+    // Writes a new picture, deletes a removed one (every change, EventCreatorScreen::persist).
+    bool save(data::ModEventDef& ed, const std::string& dir, const std::string& id) {
+        const std::string r = rel(id);
+        if (!px.empty()) {
+            host_make_dir(dir + "/pictures");
+            if (!write_host_file(dir + "/" + r, encode_png(u32(w), u32(h), px))) return false;
+            ed.*field = r;
+            px.clear();
+            tex_dirty = true; // (now from its file)
+        } else if (removed) {
+            host_remove(dir + "/" + r);
+            (ed.*field).clear();
+        } else if (!has(ed, id)) {
+            (ed.*field).clear();
+        }
+        removed = false;
+        host = (ed.*field).empty() ? std::string() : dir + "/" + r;
+        return true;
+    }
+
+    // Its file in an exported mod <id>/ (d: the exported event, whose field it sets or clears).
+    void put(std::vector<std::pair<std::string, Bytes>>& files, data::ModEventDef& d, const data::ModEventDef& ed,
+             const std::string& own_id, const std::string& id) const {
+        const std::string r = rel(id);
+        if (!px.empty()) {
+            files.emplace_back(id + "/" + r, encode_png(u32(w), u32(h), px));
+            d.*field = r;
+        } else if (std::optional<Bytes> b; !removed && has(ed, own_id) && (b = read_host_file(path(ed, own_id)))) {
+            files.emplace_back(id + "/" + r, std::move(*b));
+            d.*field = r;
+        } else {
+            (d.*field).clear();
+        }
+    }
+
+    // Its preview (none drawn without one).
+    void draw(SDL_Renderer* renderer, const SDL_FRect& dst, const data::ModEventDef& ed, const std::string& id) {
+        if (tex_dirty) {
+            tex_dirty = false;
+            if (tex) SDL_DestroyTexture(tex), tex = nullptr;
+            std::vector<u32> p = px;
+            u32 pw = u32(w), ph = u32(h);
+            if (p.empty() && !removed && has(ed, id))
+                if (std::optional<Bytes> b = read_host_file(path(ed, id))) try {
+                    PngImage img = decode_png(*b, 4096);
+                    pw = img.width, ph = img.height, p = std::move(img.rgba);
+                } catch (const std::exception&) {
+                }
+            if (!p.empty()) {
+                tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, int(pw), int(ph));
+                if (tex) {
+                    SDL_UpdateTexture(tex, nullptr, p.data(), int(pw * 4));
+                    SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
+                }
+            }
+        }
+        if (tex) SDL_RenderTexture(renderer, tex, nullptr, &dst);
+    }
+};
+
 } // namespace
 
 class EventCreatorScreen : public Screen {
 public:
     ~EventCreatorScreen() override {
-        if (picture_tex_) SDL_DestroyTexture(picture_tex_);
+        if (map_.tex) SDL_DestroyTexture(map_.tex);
     }
-
     void update(App& app, double) override {
         update_page(app);
         // Every change is saved as it is made (the event's file; GT Mode reads it at its next visit).
@@ -145,7 +247,17 @@ public:
             }
             return;
         }
-        if (waiting_) return; // (a file dialog is open)
+        if (waiting_) { // a file dialog is open: Cancel (a tap, Triangle or Circle) stops waiting for it
+            bool stop = app.menu().pressed(PadButton::Triangle) || app.menu().pressed(PadButton::Circle);
+            for (const PointerInput::Action& a : pointer_.take()) // (taps made meanwhile go nowhere else)
+                if (a.kind == PointerInput::Action::Kind::Click)
+                    if (const HitArea* h = hits_.at(a.x, a.y); h && h->id == kHitWait) stop = true;
+            if (stop) {
+                waiting_ = false; // (its late answer is dropped when the next dialog opens: show_dialog)
+                app.menu().suppress();
+            }
+            return;
+        }
         if (page_ == Page::Cars) {
             update_cars(app);
             return;
@@ -180,6 +292,7 @@ public:
     }
 
     TouchLayout touch_layout() const override {
+        if (name_keyboard_.is_open()) return TouchLayout::None; // (its keys are tapped directly)
         return page_ == Page::Cars || page_ == Page::Courses ? TouchLayout::Menu : TouchLayout::None;
     }
 
@@ -207,7 +320,7 @@ public:
         if (!error_.empty()) {
             ui.header("EVENT CREATOR", "");
             ui.text_center(150, error_, colors::kBad);
-            footer_actions(ui, "", {{"Triangle: back", kFootBack}}, hits_, kHitFooter, pointer_);
+            footer_actions(ui, "", {{"{Triangle}: back", kFootBack}}, hits_, kHitFooter, pointer_);
             return;
         }
         if (page_ == Page::Cars) {
@@ -227,13 +340,31 @@ public:
         std::string hint = rows.empty() ? std::string() : rows[size_t(sel_)].hint;
         if (!note_.empty()) hint = note_;
         if (naming_ && !name_keyboard_.is_open()) hint = "Type, Enter to keep, Esc to cancel";
-        footer_actions(ui, hint, {{"Cross: choose", kFootChoose}, {"Triangle: back", kFootBack}}, hits_, kHitFooter, pointer_);
+        if (waiting_) {
+            render_wait(ui);
+            return;
+        }
+        footer_actions(ui, hint, {{"{Cross}: choose", kFootChoose}, {"{Triangle}: back", kFootBack}}, hits_, kHitFooter, pointer_);
         if (naming_) render_naming(ui);
     }
 
+    // While a file dialog is open: a box with Cancel, so a dialog the player can't reach (or one that never answers)
+    // doesn't hold the page (as the save pages' "working" window, menu/flow/save_page.h).
+    void render_wait(Ui& ui) {
+        hits_.clear(); // (only Cancel answers)
+        const float w = 300, h = 74, x = std::floor((ui.width() - w) / 2), y = std::floor((ui.height() - h) / 2);
+        ui.fill_round(x - 2, y - 2, w + 4, h + 4, 6, colors::kOutline);
+        ui.fill_round(x, y, w, h, 5, colors::kPanel);
+        ui.text_center_in(x, w, y + 12, "Waiting for the file dialog...", colors::kText);
+        const float bw = ui.touch() ? 110.0f : 90.0f, bh = ui.touch() ? 26.0f : 18.0f;
+        const UiRect cancel{std::floor(x + (w - bw) / 2), y + h - bh - 10, bw, bh};
+        ui.button(cancel, "Cancel", true, false, false);
+        hits_.add(cancel, kHitWait);
+    }
+
 private:
-    enum class Page { List, Event, Race, Pool, Entry, Prizes, Rules, Allowed, Cars, Courses };
-    enum Hit { kHitRow, kHitLeft, kHitRight, kHitButton, kHitFooter };
+    enum class Page { List, Event, Race, Pool, Entry, Prizes, Points, Rules, Allowed, Cars, Courses };
+    enum Hit { kHitRow, kHitLeft, kHitRight, kHitButton, kHitFooter, kHitWait, kHitMap };
     enum Foot { kFootChoose, kFootBack };
     enum class Pick { None, PrizeCar, PoolAdd, EntryCar, AllowedCar };
     enum class Text { None, Title, Description, Number };
@@ -253,6 +384,8 @@ private:
     static constexpr float kLeftX = 8, kLeftW = 310, kRowH = 18, kTopY = 26;
     static constexpr float kRightX = 326, kRightW = 306;
     static constexpr float kButtonY = 318, kButtonH = 22;
+    // A point-to-point race's Start point / Finish point rows, under its map at the right of the race page.
+    static constexpr float kSectionX = 256, kSectionW = 376, kSectionRowsY = kButtonY - 6 - 2 * kRowH;
 
     // --- data -----------------------------------------------------------------------------------
 
@@ -325,18 +458,154 @@ private:
         std::sort(events_.begin(), events_.end(), [](const data::ModEventDef& a, const data::ModEventDef& b) { return a.title < b.title; });
     }
 
-    // How many opponents a course's start grid holds (the player takes a place).
+    // How many opponents a course's field holds (the player takes a place): course_field_size, up to 31 where the grid can
+    // be made longer along the course's racing line.
     int grid_limit(App& app, const std::string& course) {
         auto [it, fresh] = grid_limits_.try_emplace(course, data::ModEventDef::kMaxOpponents);
         if (fresh)
-            if (std::optional<Bytes> f = app.vfs()->read(course_file_path(*app.vfs(), course))) try {
-                const course::CourseFile cf = course::CourseFile::parse(*f);
-                const int slots = int(course::Road::parse(cf.section(*f, course::kSlotRoad)).grid.size());
-                it->second = std::clamp(slots - 1, 1, data::ModEventDef::kMaxOpponents);
-            } catch (const std::exception& e) {
-                LOG_WARN("Event creator: %s's start grid: %s", course.c_str(), e.what());
-            }
+            if (const int cars = course_field_size(*app.vfs(), course); cars > 0)
+                it->second = std::clamp(cars - 1, 1, data::ModEventDef::kMaxOpponents);
         return it->second;
+    }
+
+    // A course's lap length (metres; 0 unknown), read once.
+    float lap_length(App& app, const std::string& course) {
+        auto [it, fresh] = lap_lengths_.try_emplace(course, 0.0f);
+        if (fresh) it->second = course_lap_length(*app.vfs(), course);
+        return it->second;
+    }
+    // The course's map and centre line, read once per course (the page's renderer for the texture).
+    void load_section_map(App& app, const std::string& course) {
+        if (map_.course == course) return;
+        if (map_.tex) SDL_DestroyTexture(map_.tex);
+        map_ = {};
+        map_.course = course;
+        std::optional<Bytes> f = app.vfs() ? app.vfs()->read(course_file_path(*app.vfs(), course)) : std::nullopt;
+        if (!f) return;
+        try {
+            const course::CourseFile cf = course::CourseFile::parse(*f);
+            const course::Road road = course::Road::parse(cf.section(*f, course::kSlotRoad));
+            map_.lap = road.length;
+            for (const course::Checkpoint& c : road.checkpoints)
+                map_.centre.push_back({(c.x0 + c.x1) / 2, (c.z0 + c.z1) / 2, c.distance});
+            std::sort(map_.centre.begin(), map_.centre.end(), [](const auto& a, const auto& b) { return a[2] < b[2]; });
+            if (race::decode_course_map(cf.section(*f, course::kSlotCourseMap), map_.img)) {
+                map_.tex = SDL_CreateTexture(app.renderer(), SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, int(map_.img.w),
+                                             int(map_.img.h));
+                if (map_.tex) {
+                    SDL_UpdateTexture(map_.tex, nullptr, map_.img.rgba.data(), int(map_.img.w * 4));
+                    SDL_SetTextureBlendMode(map_.tex, SDL_BLENDMODE_BLEND);
+                    SDL_SetTextureScaleMode(map_.tex, SDL_SCALEMODE_LINEAR);
+                }
+                map_.img.rgba.clear();
+            }
+        } catch (const std::exception& e) {
+            LOG_WARN("Event creator: %s's map: %s", course.c_str(), e.what());
+        }
+    }
+    // The centre line's point at fraction `at` of the lap (between the checkpoints round it, over the line too).
+    bool section_xz(float at, float& x, float& z) const {
+        const auto& c = map_.centre;
+        if (c.size() < 2 || map_.lap <= 0) return false;
+        const float d = at * map_.lap;
+        size_t k = 0;
+        while (k < c.size() && c[k][2] <= d) ++k;
+        const auto& a = c[(k + c.size() - 1) % c.size()];
+        const auto& b = c[k % c.size()];
+        float da = a[2], db = b[2];
+        float dd = d;
+        if (db <= da) db += map_.lap; // (the stretch over the line)
+        if (dd < da) dd += map_.lap;
+        const float t = db > da ? std::clamp((dd - da) / (db - da), 0.0f, 1.0f) : 0.0f;
+        x = a[0] + (b[0] - a[0]) * t, z = a[1] + (b[1] - a[1]) * t;
+        return true;
+    }
+    // The fraction of the lap (in the creator's 0.5% steps) of the centre line's point nearest to world (x, z).
+    float section_at(float x, float z) const {
+        const auto& c = map_.centre;
+        float best = 1e30f, at = 0;
+        for (size_t k = 0; k < c.size(); ++k) {
+            const auto& a = c[k];
+            const auto& b = c[(k + 1) % c.size()];
+            const float ex = b[0] - a[0], ez = b[1] - a[1], len2 = ex * ex + ez * ez;
+            const float t = len2 > 0 ? std::clamp(((x - a[0]) * ex + (z - a[1]) * ez) / len2, 0.0f, 1.0f) : 0.0f;
+            const float px = a[0] + ex * t - x, pz = a[1] + ez * t - z, d2 = px * px + pz * pz;
+            if (d2 < best) {
+                float db = b[2];
+                if (db <= a[2]) db += map_.lap;
+                best = d2, at = (a[2] + (db - a[2]) * t) / map_.lap;
+            }
+        }
+        at -= std::floor(at);
+        return float(int(std::lround(at * 200)) % 200) / 200;
+    }
+    // The map in `area` (fitted, its aspect kept) with the section's start (green) and finish (chequered); a tap places the
+    // selected one (the Finish row's, else the start).
+    void render_section_map(App& app, Ui& ui, const data::ModEventRace& r, UiRect area) {
+        load_section_map(app, r.course);
+        ui.text(area.x, area.y, "Tap the map to place the start point, or the finish point with its row chosen", colors::kDim);
+        area.y += 14, area.h -= 14;
+        if (!map_.tex || map_.img.w == 0 || map_.centre.size() < 2) {
+            ui.text(area.x, area.y + 20, "No map of this course: use Left/Right on its points", colors::kDim);
+            map_.box = {};
+            return;
+        }
+        const float s = std::min(area.w / float(map_.img.w), area.h / float(map_.img.h));
+        const float w = float(map_.img.w) * s, h = float(map_.img.h) * s;
+        map_.box = {area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h};
+        ui.fill(map_.box.x - 1, map_.box.y - 1, w + 2, h + 2, colors::kOutline);
+        ui.fill(map_.box.x, map_.box.y, w, h, colors::kPanel);
+        const SDL_FRect dst{map_.box.x, map_.box.y, w, h};
+        SDL_RenderTexture(app.renderer(), map_.tex, nullptr, &dst);
+        auto mark = [&](float at, bool finish) {
+            float wx, wz, px, py;
+            if (!section_xz(at, wx, wz)) return;
+            map_.img.to_pixel(wx, wz, px, py);
+            const float cx = map_.box.x + px * s, cy = map_.box.y + py * s, q = 3;
+            ui.fill(cx - q - 1, cy - q - 1, 2 * q + 2, 2 * q + 2, Color{0, 0, 0, 230});
+            if (!finish) ui.fill(cx - q, cy - q, 2 * q, 2 * q, colors::kGood);
+            else
+                for (int k = 0; k < 4; ++k)
+                    ui.fill(cx - q + float(k % 2) * q, cy - q + float(k / 2) * q, q, q,
+                            k == 0 || k == 3 ? Color{255, 255, 255} : Color{20, 20, 20});
+        };
+        mark(r.section_start, false);
+        mark(r.section_finish, true);
+        hits_.add(map_.box, kHitMap);
+    }
+    void place_on_map(App& app, float ux, float uy) {
+        if (page_ != Page::Race || map_.box.w <= 0 || map_.box.h <= 0) return;
+        data::ModEventRace& r = ed_.races[size_t(race_)];
+        if (!r.section || map_.course != r.course) return;
+        float x, z;
+        map_.img.to_world((ux - map_.box.x) / map_.box.w * float(map_.img.w), (uy - map_.box.y) / map_.box.h * float(map_.img.h),
+                          x, z);
+        const float at = section_at(x, z);
+        const std::vector<Row> rows = build_rows(app);
+        const bool finish = sel_ >= 0 && sel_ < int(rows.size()) && rows[size_t(sel_)].label == "Finish point";
+        float& mine = finish ? r.section_finish : r.section_start;
+        const float other = finish ? r.section_start : r.section_finish;
+        if (std::lround(at * 200) == std::lround(other * 200)) return; // (start and finish never the same point)
+        mine = at, dirty_ = true;
+        picker_sound(app, "ok");
+    }
+    // A point of a point-to-point section (a fraction of the lap) as the creator shows it: km along the lap from the line.
+    std::string section_point(App& app, const std::string& course, float at) {
+        const float lap = lap_length(app, course);
+        char s[48];
+        if (lap > 0) std::snprintf(s, sizeof(s), "%.2f km of %.2f", double(at * lap / 1000), double(lap / 1000));
+        else std::snprintf(s, sizeof(s), "%.1f%% of the lap", double(at * 100));
+        return s;
+    }
+    // A section's length in the race list.
+    std::string section_text(App& app, const data::ModEventRace& r) {
+        float d = r.section_finish - r.section_start;
+        if (d <= 0) d += 1;
+        const float lap = lap_length(app, r.course);
+        char s[48];
+        if (lap > 0) std::snprintf(s, sizeof(s), "%.2f km sprint", double(d * lap / 1000));
+        else std::snprintf(s, sizeof(s), "sprint");
+        return s;
     }
 
     std::string course_name(const std::string& label) const {
@@ -504,6 +773,7 @@ private:
             return ed_.title + "  >  Opponents  >  " + (entry_ >= 0 && entry_ < int(p.size()) ? car_name(entry_car(p[size_t(entry_)])) : std::string());
         }
         case Page::Prizes: return ed_.title + "  >  Prizes";
+        case Page::Points: return ed_.title + "  >  Prizes  >  Points";
         case Page::Rules: return ed_.title + "  >  Car rules";
         case Page::Allowed: return ed_.title + "  >  Car rules  >  Cars allowed";
         default: return "";
@@ -518,6 +788,7 @@ private:
         case Page::Pool: return pool_rows(app);
         case Page::Entry: return entry_rows(app);
         case Page::Prizes: return prize_rows(app);
+        case Page::Points: return points_rows(app);
         case Page::Rules: return rule_rows(app);
         case Page::Allowed: return allowed_rows(app);
         default: return {};
@@ -564,7 +835,7 @@ private:
             const data::ModEventDef& d = events_[i];
             const std::string races = std::to_string(d.races.size()) + (d.races.size() == 1 ? " race" : " races");
             rows.push_back(action_row(d.title, d.championship ? "Championship, " + races : races,
-                                      "Cross: edit   In GT Mode: " + league_title(league_on_disc(d.league)),
+                                      "{Cross}: edit   In GT Mode: " + league_title(league_on_disc(d.league)),
                                       [this, &app, i] { edit_event(app, i); }, kLeftX, y));
         }
         rows.push_back(back_row(app));
@@ -584,14 +855,17 @@ private:
                                  [this, &app] { begin_naming(app, Text::Title); }, x, y));
         rows.push_back(field_row("Description", "description", ed_.description, "", "A line about it (shown on its card)",
                                  [this, &app] { begin_naming(app, Text::Description); }, x, y));
-        rows.push_back(action_row("Picture", picture_state(), "Cross: choose a picture (PNG); it fills the screen behind the event",
-                                  [this, &app] { open_dialog(app, menu::flow::FileDialogs::Kind::OpenPicture, ""); }, x, y));
-        if (has_picture()) {
-            rows.push_back(action_row("", "Remove picture", "Cross: no picture (GT Mode shows the title instead)", [this] {
-                picture_.clear(), picture_removed_ = true, dirty_ = true;
-                picture_tex_dirty_ = true;
-            }, x, y));
-        }
+        rows.push_back(action_row("Picture", picture_.state(ed_, id_), "{Cross}: choose a picture (PNG); it fills the screen behind the event",
+                                  [this, &app] { pick_picture(app, false); }, x, y));
+        if (picture_.has(ed_, id_))
+            rows.push_back(action_row("", "Remove picture", "{Cross}: no picture (GT Mode shows the title instead)",
+                                      [this] { picture_.remove(), dirty_ = true; }, x, y));
+        rows.push_back(action_row("Icon", icon_.state(ed_, id_),
+                                  "{Cross}: choose the small picture (PNG) its league's strip shows; without one, the picture",
+                                  [this, &app] { pick_picture(app, true); }, x, y));
+        if (icon_.has(ed_, id_))
+            rows.push_back(action_row("", "Remove icon", "{Cross}: no icon (the strip shows the picture)",
+                                      [this] { icon_.remove(), dirty_ = true; }, x, y));
         const int li = int(std::find(leagues_.begin(), leagues_.end(), league_on_disc(ed_.league)) - leagues_.begin());
         rows.push_back(value_row("League", league_title(leagues_[size_t(li)]), "Where GT Mode lists it (this disc's leagues)",
                                  [this, li](int h) {
@@ -606,23 +880,22 @@ private:
         static const char* const kLicenses[] = {"None", "B", "A", "International B", "International A", "S", "Rally"};
         auto cycle = [this](int& v, int n) { return [this, &v, n](int h) { v = (v + (h < 0 ? -1 : 1) + n) % n, dirty_ = true; }; };
         rows.push_back(value_row("License", kLicenses[ed_.license], "The license a player needs to enter", cycle(ed_.license, 7), x, y));
-        rows.push_back(action_row("Car rules", rules_summary(), "Cross: which cars may enter",
+        rows.push_back(action_row("Car rules", rules_summary(), "{Cross}: which cars may enter",
                                   [this] { open_sub(Page::Rules); }, x, y));
-        rows.push_back(action_row("Prizes", money(ed_.prizes[0]) + " for 1st", "Cross: prize money and a prize car",
+        rows.push_back(action_row("Prizes", money(ed_.prizes[0]) + " for 1st", "{Cross}: prize money and a prize car",
                                   [this] { open_sub(Page::Prizes); }, x, y));
         rows.push_back(action_row("Opponents", std::to_string(ed_.field.size()) + (ed_.field.size() == 1 ? " car" : " cars"),
-                                  ed_.championship ? "Cross: the cars a championship's field is drawn from"
-                                                   : "Cross: the cars every race without its own draws its opponents from",
+                                  ed_.championship ? "{Cross}: the cars a championship's field is drawn from"
+                                                   : "{Cross}: the cars every race without its own draws its opponents from",
                                   [this] { open_pool(-1); }, x, y));
         // The races, at the right under the picture.
         float ry = 146;
         for (size_t k = 0; k < ed_.races.size(); ++k) {
             const data::ModEventRace& r = ed_.races[k];
-            const std::string laps = std::to_string(r.laps) + (r.laps == 1 ? " lap" : " laps");
+            const std::string laps = r.section ? section_text(app, r) : std::to_string(r.laps) + (r.laps == 1 ? " lap" : " laps");
             const bool own = !ed_.championship && !r.opponents.empty();
-            (void)app;
             rows.push_back(action_row("Race " + std::to_string(k + 1), course_name(r.course) + ", " + laps + (own ? ", own cars" : ""),
-                                      "Cross: its course, laps and opponents", [this, &app, k] { open_race(app, int(k)); }, kRightX, ry,
+                                      "{Cross}: its course, laps and opponents", [this, &app, k] { open_race(app, int(k)); }, kRightX, ry,
                                       kRightW));
         }
         if (int(ed_.races.size()) < data::ModEventDef::kMaxRaces)
@@ -641,7 +914,7 @@ private:
         data::ModEventRace& r = ed_.races[size_t(race_)];
         float y = 110;
         const float x = kLeftX, w = 232;
-        rows.push_back(action_row("Course", course_name(r.course), "Cross: choose a course   Left/Right: the next one",
+        rows.push_back(action_row("Course", course_name(r.course), "{Cross}: choose a course   {Left/Right}: the next one",
                                   [this] { open_courses(); }, x, y, w));
         rows.back().change = [this, &app, &r](int h) {
             auto it = std::find_if(courses_.begin(), courses_.end(), [&](const PickerCourse& c) { return c.label == r.course; });
@@ -649,9 +922,37 @@ private:
             r.course = courses_[size_t((i + (h < 0 ? -1 : 1) + n) % n)].label;
             course_changed(app);
         };
-        rows.push_back(value_row("Laps", std::to_string(r.laps), "Left/Right: laps (L1/R1: 10 at a time)", [this, &r](int h) {
-            r.laps = (r.laps - 1 + h + kMaxLaps * 10) % kMaxLaps + 1, dirty_ = true;
-        }, x, y, w));
+        // Laps round the course, or a point-to-point section of it (issue 707): from a start to a finish, once.
+        rows.push_back(value_row("Race", r.section ? "Point to point" : "Laps",
+                                 "Laps: round the course from its grid. Point to point: from a start of your choosing to a finish, once",
+                                 [this, &r](int) {
+                                     r.section = !r.section;
+                                     if (r.section && r.section_start == r.section_finish) r.section_start = 0, r.section_finish = 0.5f;
+                                     dirty_ = true;
+                                 }, x, y, w));
+        if (!r.section)
+            rows.push_back(value_row("Laps", std::to_string(r.laps), "{Left/Right}: laps ({L1}/{R1}: 10 at a time)", [this, &r](int h) {
+                r.laps = (r.laps - 1 + h + kMaxLaps * 10) % kMaxLaps + 1, dirty_ = true;
+            }, x, y, w));
+        else {
+            // In steps of 0.5% of the lap (L1/R1: 5%), round the lap; start and finish never the same point.
+            auto move = [this](float& at, float other, int h) {
+                int k = int(std::lround(at * 200)) + h;
+                k = ((k % 200) + 200) % 200;
+                if (k == int(std::lround(other * 200)) % 200) k = ((k + (h < 0 ? -1 : 1)) % 200 + 200) % 200;
+                at = float(k) / 200, dirty_ = true;
+            };
+            // Under the map at the right (the left column is full).
+            float py = kSectionRowsY;
+            rows.push_back(value_row("Start point", section_point(app, r.course, r.section_start),
+                                     "{Left/Right}: where the race starts, along the lap from the start line ({L1}/{R1}: 10 steps); the grid lines up behind it",
+                                     [&r, move](int h) { move(r.section_start, r.section_finish, h); }, kSectionX, py,
+                                     kSectionW));
+            rows.push_back(value_row("Finish point", section_point(app, r.course, r.section_finish),
+                                     "{Left/Right}: where the race finishes ({L1}/{R1}: 10 steps); before the start: the race runs over the start line",
+                                     [&r, move](int h) { move(r.section_finish, r.section_start, h); }, kSectionX, py,
+                                     kSectionW));
+        }
         static const char* const kSkillNames[] = {"League's", "Easy", "Normal", "Hard", "Professional"};
         rows.push_back(value_row("Skill", kSkillNames[std::clamp(r.skill, -1, 3) + 1], skill_facts(r),
                                  [this, &r](int h) { r.skill = (r.skill + 1 + (h < 0 ? -1 : 1) + 5) % 5 - 1, dirty_ = true; }, x, y, w));
@@ -665,18 +966,53 @@ private:
                                      }, x, y, w));
         if (own)
             rows.push_back(action_row("Its cars", std::to_string(r.opponents.size()) + (r.opponents.size() == 1 ? " car" : " cars"),
-                                      "Cross: the cars this race draws its opponents from", [this] { open_pool(race_); }, x, y, w));
-        const int most = std::min({data::ModEventDef::kMaxOpponents, int(race_pool(r).size()), grid_limit(app, r.course)});
-        const int n = r.cars > 0 ? std::min(r.cars, most) : most;
+                                      "{Cross}: the cars this race draws its opponents from", [this] { open_pool(race_); }, x, y, w));
+        // As many as the grid holds, more than the pool has too (its cars come up more than once).
+        const int most = std::min(data::ModEventDef::kMaxOpponents, grid_limit(app, r.course));
+        const int n = racing_you(r, most);
         rows.push_back(value_row("Racing you", std::to_string(n) + (n == 1 ? " car" : " cars"),
-                                 "How many cars it draws (" + course_name(r.course) + "'s grid has room for " +
-                                     std::to_string(grid_limit(app, r.course)) + ")",
+                                 "How many cars it draws; fewer cars to draw from come up more than once (" +
+                                     course_name(r.course) + "'s grid has room for " + std::to_string(grid_limit(app, r.course)) + ")",
                                  [this, &r, n, most](int h) { r.cars = std::clamp(n + (h < 0 ? -1 : 1), 1, std::max(most, 1)), dirty_ = true; },
+                                 x, y, w));
+        static const char* const kStarts[] = {"Standing", "Rolling"};
+        const bool league_rolling = league_rule(0x1F3) == 3;
+        rows.push_back(value_row("Start", r.start < 0 ? std::string(kStarts[league_rolling]) + " (league's)" : kStarts[r.start],
+                                 "Standing: from the grid, as the series races. Rolling: the field sets off at 80 km/h and you take the wheel after 5 seconds, as in the endurance races",
+                                 [this, &r](int h) { r.start = (r.start + 1 + (h < 0 ? -1 : 1) + 3) % 3 - 1, dirty_ = true; }, x, y, w));
+        static const char* const kWears[] = {"Off", "On"};
+        const bool dirt = course_dirt(r.course), league_wear = league_rule(0x1BD) != 0;
+        rows.push_back(value_row("Tire wear", dirt ? "Off (dirt course)"
+                                              : r.wear < 0 ? std::string(kWears[league_wear]) + " (league's)" : kWears[r.wear],
+                                 dirt ? "GT3 races on dirt have no tire wear"
+                                      : "On: tires wear, as in the endurance races and many of the later leagues' races; pit for fresh ones",
+                                 [this, &r](int h) { r.wear = (r.wear + 1 + (h < 0 ? -1 : 1) + 3) % 3 - 1, dirty_ = true; }, x, y, w));
+        static const char* const kCatchUps[] = {"Off", "On"};
+        const bool league_band = league_rule(0x1B7) != 0 || league_rule(0x1B8) != 0 || league_rule(0x1BA) != 0 || league_rule(0x1BB) != 0;
+        rows.push_back(value_row("Catch-up", r.catch_up < 0 ? std::string(kCatchUps[league_band]) + " (league's)" : kCatchUps[r.catch_up],
+                                 "Catch-up: cars far ahead of you slow down, cars far behind you speed up",
+                                 [this, &r](int h) { r.catch_up = (r.catch_up + 1 + (h < 0 ? -1 : 1) + 3) % 3 - 1, dirty_ = true; }, x, y, w));
+        // The grid (ours, not GT3's: see data::ModEventRace::grid) and the player's place on it.
+        rows.push_back(value_row("Grid", r.grid == 1 ? "As listed" : "By power (GT3's)",
+                                 ed_.championship ? "By power: lightest per power on pole, as GT3. As listed: the opponents in the order the first round lined them up"
+                                                  : "By power: drawn from its cars, lightest per power on pole, as GT3. As listed: its cars in their list's order from pole",
+                                 [this, &r](int) { r.grid = r.grid == 1 ? 0 : 1, dirty_ = true; }, x, y, w));
+        const int places = n + 1, place = r.place > 0 && r.place < places ? r.place : 0;
+        rows.push_back(value_row("Your place", place == 0 ? "Last (GT3's)" : ordinal(place) + (place == 1 ? " (pole)" : ""),
+                                 "Where you start: behind the opponents, as GT3, or any place on the grid",
+                                 [this, &r, place, places](int h) { r.place = (place + (h < 0 ? -1 : 1) + places) % places, dirty_ = true; },
                                  x, y, w));
         rows.push_back(button(armed_ ? "Press again" : "Remove race", {kLeftX, kButtonY, 120, kButtonH}, [this, &app] { remove_race(app); },
                               false, "Takes the race out of the event (press twice)"));
         editing_buttons(rows);
         return rows;
+    }
+
+    // How many opponents a race draws: its own count, else as many as its pool has, at most five (the loader's
+    // default); at most `most`.
+    int racing_you(const data::ModEventRace& r, int most) const {
+        const int n = r.cars > 0 ? r.cars : std::min(int(race_pool(r).size()), data::ModEventDef::kDefaultOpponents);
+        return std::clamp(n, 1, std::max(most, 1));
     }
 
     // The pool a race draws from: its own cars, else the event's.
@@ -691,14 +1027,15 @@ private:
         float y = kTopY;
         std::vector<data::ModEventCar>& p = pool();
         if (p.size() < size_t(data::ModEventDef::kMaxPool))
-            rows.push_back(action_row("", "Add a car", "Cross: choose a car (then its version and color)",
+            rows.push_back(action_row("", "Add a car", "{Cross}: choose a car (then its version and color)",
                                       [this, &app] { open_cars(app, Pick::PoolAdd, 0, 0); }, kLeftX, y));
         editing_buttons(rows);
         // The cars, at the right: Cross opens one.
         const float colw = kRightW / 2;
         for (size_t i = 0; i < p.size(); ++i) {
             float ly = 0;
-            Row r = action_row("", entry_name(p[i]), "Cross: its version, color and parts", [this, i] { open_entry(int(i)); },
+            Row r = action_row("", std::to_string(i + 1) + ". " + entry_name(p[i]), "{Cross}: its version, color, parts and place in the list",
+                               [this, i] { open_entry(int(i)); },
                                kRightX + float(i % 2) * colw, ly, colw);
             r.r.y = kTopY + 16 + float(i / 2) * 14, r.r.h = 14;
             r.dim = true;
@@ -714,7 +1051,7 @@ private:
         data::ModEventCar& c = p[size_t(entry_)];
         const std::string car = entry_car(c);
         float y = kTopY;
-        rows.push_back(action_row("Car", car_name(car), "Cross: another car", [this, &app, car] {
+        rows.push_back(action_row("Car", car_name(car), "{Cross}: another car", [this, &app, car] {
             open_cars(app, Pick::EntryCar, car_index(car), 0);
         }, kLeftX, y));
         const std::vector<Version> vs = versions(car);
@@ -736,6 +1073,17 @@ private:
                                      c.color = k < 0 ? 0xFFFFFFFFu : data_->color_id(car, k);
                                      dirty_ = true;
                                  }, kLeftX, y));
+        // Its place in the list: a race with its grid as listed starts its cars in this order.
+        if (p.size() > 1)
+            rows.push_back(value_row("In the list", std::to_string(entry_ + 1) + " of " + std::to_string(p.size()),
+                                     "{Left/Right}: earlier or later in the list (a grid as listed starts the cars in its order)",
+                                     [this](int h) {
+                                         std::vector<data::ModEventCar>& q = pool();
+                                         const int to = entry_ + (h < 0 ? -1 : 1);
+                                         if (to < 0 || to >= int(q.size())) return;
+                                         std::swap(q[size_t(entry_)], q[size_t(to)]);
+                                         entry_ = to, dirty_ = true;
+                                     }, kLeftX, y));
         // A tune's parts: every category the shops have parts for this car in (the right column, then the left).
         if (is_tune(c))
             if (data::ModEventTune* t = tune(c.label.substr(5))) {
@@ -797,12 +1145,36 @@ private:
         if (ed_.championship)
             rows.push_back(field_row("Champion's bonus", "bonus", amount(ed_.bonus), " Cr.", "Up to " + money(max_bonus_),
                                      [this, &app] { begin_number(app, "Champion's bonus", "bonus", &ed_.bonus, max_bonus_); }, kLeftX, y));
-        y += 8;
-        rows.push_back(action_row("Prize car", ed_.prize_car.empty() ? "None" : car_name(ed_.prize_car),
-                                  ed_.championship ? "Given once, for winning the championship. Cross: choose   Left/Right: none"
-                                                   : "Given once, for winning every race. Cross: choose   Left/Right: none",
-                                  [this, &app] { open_cars(app, Pick::PrizeCar, car_index(ed_.prize_car), prize_paint_index()); }, kLeftX, y));
-        rows.back().change = [this](int) { ed_.prize_car.clear(), ed_.prize_paint = -1, dirty_ = true; };
+        if (ed_.championship) {
+            y += 8;
+            rows.push_back(action_row("Points", points_summary(), "{Cross}: the points each place scores in a round",
+                                      [this] { open_sub(Page::Points); }, kLeftX, y));
+        }
+        // The prize cars, at the right: one is given once; two or more go to the roulette on every win.
+        float ry = kTopY;
+        const size_t room = ed_.prize_room();
+        for (size_t i = 0; i < ed_.prize_cars.size(); ++i) {
+            const data::ModEventPrize& pc = ed_.prize_cars[i];
+            rows.push_back(action_row(i == 0 ? "Prize car" : "", car_name(pc.car), prize_hint() + "  {Cross}: another car   {Left/Right}: none",
+                                      [this, &app, i] { open_prize(app, int(i)); }, kRightX, ry, kRightW));
+            Row& car = rows.back();
+            if (i > 0) car.label = "or"; // (the roulette's other cars)
+            car.change = [this, i](int) { ed_.prize_cars.erase(ed_.prize_cars.begin() + std::ptrdiff_t(i)), dirty_ = true; };
+            const int n = data_->color_count(pc.car), pi = pc.paint < 0 ? -1 : data_->color_index(pc.car, pc.paint);
+            rows.push_back(value_row("Its color", pi < 0 ? "Random" : Ui::clip(data_->color_name_latin(u32(pc.paint)), 150),
+                                     "The prize car's paint, or one picked at random when it is given", [this, i, n, pi](int h) {
+                                         data::ModEventPrize& e = ed_.prize_cars[i];
+                                         const int k = (pi + 1 + (h < 0 ? -1 : 1) + n + 1) % (n + 1) - 1;
+                                         const u32 id = k < 0 ? 0xFFFFFFFFu : data_->color_id(e.car, k);
+                                         e.paint = id == 0xFFFFFFFFu ? -1 : int(id);
+                                         dirty_ = true;
+                                     }, kRightX, ry, kRightW));
+        }
+        if (ed_.prize_cars.size() < room)
+            rows.push_back(action_row(ed_.prize_cars.empty() ? "Prize car" : "", ed_.prize_cars.empty() ? "None" : "Add a car for the roulette",
+                                      ed_.prize_cars.empty() ? prize_hint() + "  {Cross}: choose" : prize_hint(),
+                                      [this, &app] { open_prize(app, int(ed_.prize_cars.size())); }, kRightX, ry, kRightW));
+        prize_rows_end_ = ry;
         editing_buttons(rows);
         return rows;
     }
@@ -894,7 +1266,7 @@ private:
                                  kLeftX, y));
         rows.push_back(action_row("Cars allowed",
                                   ed_.allowed.empty() ? "Any" : std::to_string(ed_.allowed.size()) + (ed_.allowed.size() == 1 ? " car" : " cars"),
-                                  "Cross: the list of the cars that may enter (by class, power, or one by one)",
+                                  "{Cross}: the list of the cars that may enter (by class, power, or one by one)",
                                   [this] { open_sub(Page::Allowed); }, kLeftX, y));
         y += 6;
         rows.push_back(action_row("Any car", "", "Clears every rule above", [this] {
@@ -936,7 +1308,7 @@ private:
                               true, "The list becomes the cars that pass the filters above and the event's rules"));
         y += kButtonH + 8;
         if (ed_.allowed.size() < list_room())
-            rows.push_back(action_row("", "Add a car", "Cross: choose a car", [this, &app] { open_cars(app, Pick::AllowedCar, 0, 0); },
+            rows.push_back(action_row("", "Add a car", "{Cross}: choose a car", [this, &app] { open_cars(app, Pick::AllowedCar, 0, 0); },
                                       kLeftX, y));
         if (!ed_.allowed.empty())
             rows.push_back(action_row("", "Clear the list (any car)", "", [this] { ed_.allowed.clear(), dirty_ = true; }, kLeftX, y));
@@ -945,7 +1317,7 @@ private:
         float ly = kTopY + 16;
         const float colw = kRightW / 2;
         for (size_t i = 0; i < ed_.allowed.size() && ly + float(i / 2) * 14 < kButtonY - 14; ++i) {
-            Row r = action_row("", car_name(ed_.allowed[i]), "Cross: take it off the list", [this, i] {
+            Row r = action_row("", car_name(ed_.allowed[i]), "{Cross}: take it off the list", [this, i] {
                 ed_.allowed.erase(ed_.allowed.begin() + std::ptrdiff_t(i));
                 dirty_ = true;
             }, kRightX + float(i % 2) * colw, ly, colw);
@@ -971,9 +1343,80 @@ private:
         dirty_ = true;
     }
 
-    int prize_paint_index() const {
-        if (ed_.prize_car.empty() || ed_.prize_paint < 0) return 0;
-        return data_->color_index(ed_.prize_car, ed_.prize_paint);
+    // What the prize cars do (gt_mode §10: a set of one car is given once, of more the roulette picks one on every win).
+    std::string prize_hint() const {
+        const size_t n = ed_.prize_cars.size();
+        const std::string won = ed_.championship ? "winning the championship" : ed_.races.size() == 1 ? "winning the race" : "winning every race";
+        if (ed_.prize_room() == 1) return "Given once, for " + won;
+        if (n <= 1) return "One car: given once, for " + won + ". More: the roulette picks one every time";
+        return "The roulette picks one for " + won + ", every time (a car listed twice comes up twice as often)";
+    }
+
+    void open_prize(App& app, int i) {
+        prize_ = i;
+        const bool have = i < int(ed_.prize_cars.size());
+        const data::ModEventPrize* pc = have ? &ed_.prize_cars[size_t(i)] : nullptr;
+        open_cars(app, Pick::PrizeCar, pc ? car_index(pc->car) : 0,
+                  pc && pc->paint >= 0 ? data_->color_index(pc->car, pc->paint) : 0);
+    }
+
+    // --- championship points (ours: GT3's table is its program's) ---
+
+    static std::string ordinal(int n) {
+        const char* sfx = (n % 100) / 10 == 1 ? "th" : n % 10 == 1 ? "st" : n % 10 == 2 ? "nd" : n % 10 == 3 ? "rd" : "th";
+        return std::to_string(n) + sfx;
+    }
+    // The places a round can have: the most cars any race runs (the player's included), at least GT3's six.
+    int point_places(App& app) {
+        int most = 0;
+        for (const data::ModEventRace& r : ed_.races)
+            most = std::max(most, racing_you(r, std::min(data::ModEventDef::kMaxOpponents, grid_limit(app, r.course))) + 1);
+        return std::clamp(most, 6, data::ModEventDef::kMaxPoints);
+    }
+    int place_points(size_t p) const {
+        if (ed_.points.empty()) return race::championship_points(int(p));
+        return p < ed_.points.size() ? ed_.points[p] : 0;
+    }
+    std::string points_summary() const {
+        if (ed_.points.empty()) return "GT3's (10, 6, 4, 3, 2, 1)";
+        std::string s;
+        for (size_t p = 0; p < ed_.points.size() && p < 6; ++p) s += (s.empty() ? "" : ", ") + std::to_string(ed_.points[p]);
+        return s + (ed_.points.size() > 6 ? ", ..." : "");
+    }
+
+    std::vector<Row> points_rows(App& app) {
+        std::vector<Row> rows;
+        const int places = point_places(app);
+        for (int p = 0; p < places; ++p) {
+            float y = kTopY + float(p % 16) * kRowH;
+            const int v = place_points(size_t(p));
+            rows.push_back(value_row(ordinal(p + 1), std::to_string(v) + (v == 1 ? " pt" : " pts"),
+                                     "{Left/Right}: points for this place ({L1}/{R1}: 10 at a time)", [this, p, places](int h) {
+                                         if (ed_.points.empty()) // (from GT3's)
+                                             for (int k = 0; k < places; ++k) ed_.points.push_back(race::championship_points(k));
+                                         if (int(ed_.points.size()) <= p) ed_.points.resize(size_t(p) + 1, 0);
+                                         int& e = ed_.points[size_t(p)];
+                                         e = std::clamp(e + h, 0, data::ModEventDef::kMaxPointsValue);
+                                         while (ed_.points.size() > 1 && ed_.points.back() == 0) ed_.points.pop_back();
+                                         dirty_ = true;
+                                     }, p < 16 ? kLeftX : kRightX, y, p < 16 ? kLeftW : kRightW));
+        }
+        rows.push_back(button("GT3's points", {kLeftX, kButtonY, 120, kButtonH}, [this] { ed_.points.clear(), dirty_ = true; }, false,
+                              "10, 6, 4, 3, 2, 1, and none past 6th"));
+        editing_buttons(rows);
+        return rows;
+    }
+
+    bool course_dirt(const std::string& course) const {
+        for (const data::Course& c : db_.courses())
+            if (c.label == course) return c.surface == 2;
+        return false;
+    }
+    // A byte of the race its league's races are built on (data::ModEventDef::base): its start (+0x1F3), tire wear (+0x1BD) or
+    // rubber band (+0x1B7 ..).
+    int league_rule(size_t at) const {
+        const data::Event* ev = db_.event(base_for(ed_.league));
+        return ev && ev->bytes.size() > at ? int(ev->bytes[at]) : 0;
     }
 
     // --- actions --------------------------------------------------------------------------------
@@ -1002,8 +1445,8 @@ private:
                     ed_.field.push_back({l, race::pool_color_id(*e, int(&l - e->entries.data()))});
         if (ed_.field.empty()) ed_.field.push_back({cars_.front().label, 0xFFFFFFFFu});
         id_.clear();
-        picture_host_.clear();
-        picture_.clear(), picture_removed_ = false, picture_tex_dirty_ = true;
+        picture_.open(ed_, {});
+        icon_.open(ed_, {});
         dirty_ = true;
         go(Page::Event);
         picker_sound(app, "ok");
@@ -1012,8 +1455,8 @@ private:
     void edit_event(App& app, size_t i) {
         ed_ = events_[i];
         id_ = ed_.id;
-        picture_host_ = ed_.picture.empty() ? std::string() : mod_dir(app) + "/" + ed_.picture;
-        picture_.clear(), picture_removed_ = false, picture_tex_dirty_ = true;
+        picture_.open(ed_, mod_dir(app));
+        icon_.open(ed_, mod_dir(app));
         // Lineups this disc cannot race (cars it lacks) drop those cars.
         auto keep = [this](std::vector<data::ModEventCar>& v) {
             std::erase_if(v, [this](const data::ModEventCar& c) { return car_index(entry_car(c)) < 0; });
@@ -1040,6 +1483,7 @@ private:
         case Page::Pool: return pool_race_ < 0 ? Page::Event : Page::Race;
         case Page::Entry: return Page::Pool;
         case Page::Allowed: return Page::Rules;
+        case Page::Points: return Page::Prizes;
         default: return Page::Event;
         }
     }
@@ -1101,7 +1545,7 @@ private:
 
     void open_courses() {
         auto it = std::find_if(courses_.begin(), courses_.end(), [&](const PickerCourse& c) { return c.label == ed_.races[size_t(race_)].course; });
-        course_picker_.set_labels("The race's course", "Triangle: back");
+        course_picker_.set_labels("The race's course", "{Triangle}: back");
         course_picker_.open(courses_, it == courses_.end() ? 0 : int(it - courses_.begin()), [](const std::string&) { return 0u; });
         page_ = Page::Courses;
     }
@@ -1137,9 +1581,11 @@ private:
             if (std::find(ed_.allowed.begin(), ed_.allowed.end(), l) == ed_.allowed.end() && ed_.allowed.size() < list_room())
                 ed_.allowed.push_back(l);
         } else if (picking_ == Pick::PrizeCar) {
-            ed_.prize_car = cars_[size_t(car)].label;
-            const u32 id = data_->color_id(ed_.prize_car, paint);
-            ed_.prize_paint = id == 0xFFFFFFFFu ? -1 : int(id);
+            const std::string& l = cars_[size_t(car)].label;
+            const u32 id = data_->color_id(l, paint);
+            const data::ModEventPrize pc{l, id == 0xFFFFFFFFu ? -1 : int(id)};
+            if (prize_ >= 0 && prize_ < int(ed_.prize_cars.size())) ed_.prize_cars[size_t(prize_)] = pc;
+            else if (ed_.prize_cars.size() < ed_.prize_room()) ed_.prize_cars.push_back(pc);
         } else if (picking_ == Pick::PoolAdd) {
             if (pool().size() < size_t(data::ModEventDef::kMaxPool)) {
                 undo_.push_back(ed_); // (Cancel on its page takes it out again)
@@ -1185,13 +1631,11 @@ private:
 
     void note(std::string s) { note_ = std::move(s); }
 
-    // --- the picture ----------------------------------------------------------------------------
+    // --- the pictures ---------------------------------------------------------------------------
 
-    bool has_picture() const { return !picture_.empty() || (!picture_removed_ && !picture_path().empty() && host_path_exists(picture_path())); }
-    std::string picture_path() const { return id_.empty() || ed_.picture.empty() ? std::string() : picture_host_; }
-    std::string picture_state() const {
-        if (!picture_.empty()) return "New picture";
-        return has_picture() ? "Chosen" : "None";
+    void pick_picture(App& app, bool icon) {
+        picking_icon_ = icon;
+        open_dialog(app, menu::flow::FileDialogs::Kind::OpenPicture, "");
     }
 
     void open_dialog(App& app, menu::flow::FileDialogs::Kind kind, const std::string& name) {
@@ -1229,35 +1673,12 @@ private:
         try {
             PngImage img = decode_png(*b, 8192);
             if (img.width < 16 || img.height < 16) throw std::runtime_error("too small");
-            picture_ = cover(img, kPictureW, kPictureH);
-            picture_removed_ = false, picture_tex_dirty_ = true, dirty_ = true;
-            note("Picture from " + file + " (shown 640 x 448)");
+            if (picking_icon_) icon_.set(img), note("Icon from " + file + " (shown 51 x 27)");
+            else picture_.set(img), note("Picture from " + file + " (shown 640 x 448)");
+            dirty_ = true;
         } catch (const std::exception& e) {
             note(file + " is not a PNG picture this game can read (" + std::string(e.what()) + ")");
         }
-    }
-
-    void draw_picture(App& app, const SDL_FRect& dst) {
-        if (picture_tex_dirty_) {
-            picture_tex_dirty_ = false;
-            if (picture_tex_) SDL_DestroyTexture(picture_tex_), picture_tex_ = nullptr;
-            std::vector<u32> px = picture_;
-            u32 w = kPictureW, h = kPictureH;
-            if (px.empty() && !picture_removed_ && has_picture())
-                if (std::optional<Bytes> b = read_host_file(picture_path())) try {
-                    PngImage img = decode_png(*b, 4096);
-                    w = img.width, h = img.height, px = std::move(img.rgba);
-                } catch (const std::exception&) {
-                }
-            if (!px.empty()) {
-                picture_tex_ = SDL_CreateTexture(app.renderer(), SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, int(w), int(h));
-                if (picture_tex_) {
-                    SDL_UpdateTexture(picture_tex_, nullptr, px.data(), int(w * 4));
-                    SDL_SetTextureScaleMode(picture_tex_, SDL_SCALEMODE_LINEAR);
-                }
-            }
-        }
-        if (picture_tex_) SDL_RenderTexture(app.renderer(), picture_tex_, nullptr, &dst);
     }
 
     // --- saving ---------------------------------------------------------------------------------
@@ -1300,9 +1721,8 @@ private:
         ed_.id = id_;
         // A race draws no more cars than its course's grid holds.
         for (data::ModEventRace& r : ed_.races) {
-            const int pool = int(race_pool(r).size()), room = grid_limit(app, r.course);
-            const int n = r.cars > 0 ? std::min(r.cars, pool) : std::min(pool, data::ModEventDef::kMaxOpponents);
-            if (n > room) r.cars = room;
+            const int room = grid_limit(app, r.course);
+            if (racing_you(r, data::ModEventDef::kMaxOpponents) > room) r.cars = room;
         }
         // The tunes a pool still names (a car switched back to stock leaves its tune behind).
         std::erase_if(ed_.tunes, [this](const data::ModEventTune& t) {
@@ -1313,23 +1733,10 @@ private:
             return std::none_of(ed_.races.begin(), ed_.races.end(), [&](const data::ModEventRace& r) { return named(r.opponents); });
         });
         ed_.base = base_for(league_on_disc(ed_.league) == game::kCustomLeaguePage ? std::string() : ed_.league);
-        // The picture: a new one written, a removed one deleted.
-        const std::string pic_rel = "pictures/" + id_ + ".png";
-        if (!picture_.empty()) {
-            host_make_dir(dir + "/pictures");
-            const Bytes png = encode_png(kPictureW, kPictureH, picture_);
-            if (!write_host_file(dir + "/" + pic_rel, png)) return note("Could not save the picture");
-            ed_.picture = pic_rel;
-            picture_.clear();
-            picture_tex_dirty_ = true; // (now from its file)
-        } else if (picture_removed_) {
-            host_remove(dir + "/" + pic_rel);
-            ed_.picture.clear();
-        } else if (!has_picture()) {
-            ed_.picture.clear();
-        }
-        picture_removed_ = false;
-        picture_host_ = ed_.picture.empty() ? std::string() : dir + "/" + pic_rel;
+        if (ed_.prize_cars.size() > ed_.prize_room()) ed_.prize_cars.resize(ed_.prize_room()); // (single races of more than one race: one)
+        // The pictures: new ones written, removed ones deleted.
+        if (!picture_.save(ed_, dir, id_)) return note("Could not save the picture");
+        if (!icon_.save(ed_, dir, id_)) return note("Could not save the icon");
         const std::string text = data::format_mod_event(ed_);
         if (!write_host_file(dir + "/events/" + id_ + ".ini", ByteSpan(reinterpret_cast<const u8*>(text.data()), text.size())))
             return note("Could not save the event");
@@ -1354,7 +1761,8 @@ private:
         armed_ = false;
         const std::string dir = mod_dir(app);
         host_remove(dir + "/events/" + id_ + ".ini");
-        host_remove(dir + "/pictures/" + id_ + ".png");
+        host_remove(dir + "/" + picture_.rel(id_));
+        host_remove(dir + "/" + icon_.rel(id_));
         LOG_INFO("Event creator: deleted %s", id_.c_str());
         rescan_ = false;
         app.rescan_mods();
@@ -1370,25 +1778,15 @@ private:
         open_dialog(app, menu::flow::FileDialogs::Kind::ExportEvent, (id_.empty() ? id_from(ed_.title) : id_) + ".zip");
     }
 
-    // The event as a mod of its own: <id>/mod.ini, <id>/events/<id>.ini, <id>/pictures/<id>.png.
+    // The event as a mod of its own: <id>/mod.ini, <id>/events/<id>.ini, <id>/pictures/<id>.png and <id>_icon.png.
     void write_export(const std::string& path, const std::string& file) {
         const std::string id = id_.empty() ? id_from(ed_.title) : id_;
         data::ModEventDef d = ed_;
         d.id = id;
         std::vector<std::pair<std::string, Bytes>> files;
         auto text = [](const std::string& s) { return Bytes(s.begin(), s.end()); };
-        std::vector<u32> px = picture_;
-        if (px.empty() && !picture_removed_ && has_picture())
-            if (std::optional<Bytes> b = read_host_file(picture_path())) {
-                files.emplace_back(id + "/pictures/" + id + ".png", std::move(*b));
-                d.picture = "pictures/" + id + ".png";
-            }
-        if (!px.empty()) {
-            files.emplace_back(id + "/pictures/" + id + ".png", encode_png(kPictureW, kPictureH, px));
-            d.picture = "pictures/" + id + ".png";
-        } else if (files.empty()) {
-            d.picture.clear();
-        }
+        picture_.put(files, d, ed_, id_, id);
+        icon_.put(files, d, ed_, id_, id);
         std::string mod = "[mod]\nname = " + d.title + "\n";
         if (!d.description.empty()) mod += "description = " + d.description + "\n";
         files.emplace_back(id + "/mod.ini", text(mod));
@@ -1399,16 +1797,9 @@ private:
 
     // --- text -----------------------------------------------------------------------------------
 
-    // The game's own keyboard when the field was chosen with a controller (it has no keys to type with) or in a headset
-    // (no system keyboard there); else the field types in place: a real keyboard, a phone's own screen keyboard.
-    bool game_keyboard(App& app) const {
-#if GT3R_XR
-        if (app.xr()) return true;
-#else
-        (void)app;
-#endif
-        return via_pad_;
-    }
+    // The game's own keyboard when the field was chosen with a controller (it has no keys to type with), in a headset or on
+    // a phone or tablet (use_game_keyboard); else the field types in place from a real keyboard.
+    bool game_keyboard(App& app) const { return use_game_keyboard(app, via_pad_); }
 
     void begin_naming(App& app, Text which) {
         picker_sound(app, "ok");
@@ -1417,11 +1808,12 @@ private:
         name_text_ = which == Text::Title ? ed_.title : ed_.description;
         text_label_ = which == Text::Title ? "Title" : "Description";
         edit_key_ = which == Text::Title ? "title" : "description";
-        if (game_keyboard(app)) name_keyboard_.open(text_label_, "Done", false);
-        else if (SDL_Window* w = app.window()) SDL_StartTextInput(w);
+        const bool ours = game_keyboard(app);
+        start_text_input(app.window(), ours);
+        if (ours) name_keyboard_.open(text_label_, "Done", false);
     }
 
-    // A sum typed in (credits): digits only, at most `cap`. A phone shows its number pad; a headset the game's keyboard.
+    // A sum typed in (credits): digits only, at most `cap`. The game's keyboard shows its number pad.
     void begin_number(App& app, std::string label, std::string key, u32* value, u32 cap) {
         picker_sound(app, "ok");
         naming_ = true;
@@ -1430,14 +1822,12 @@ private:
         edit_key_ = std::move(key);
         number_ = value, number_cap_ = cap;
         name_text_ = std::to_string(*value);
-        if (game_keyboard(app)) {
-            name_keyboard_.open(text_label_, "Done", false, TextKeyboard::Layout::Number);
-        } else if (SDL_Window* w = app.window()) {
-            SDL_PropertiesID props = SDL_CreateProperties();
-            SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER, SDL_TEXTINPUT_TYPE_NUMBER);
-            SDL_StartTextInputWithProperties(w, props);
-            SDL_DestroyProperties(props);
-        }
+        const bool ours = game_keyboard(app);
+        SDL_PropertiesID props = SDL_CreateProperties();
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER, SDL_TEXTINPUT_TYPE_NUMBER);
+        start_text_input(app.window(), ours, props);
+        SDL_DestroyProperties(props);
+        if (ours) name_keyboard_.open(text_label_, "Done", false, TextKeyboard::Layout::Number);
     }
     static void digits_only(std::string& s) {
         std::erase_if(s, [](char c) { return !std::isdigit(static_cast<unsigned char>(c)); });
@@ -1448,7 +1838,7 @@ private:
         naming_ = false;
         edit_key_.clear();
         name_keyboard_.close();
-        if (SDL_Window* w = app.window()) SDL_StopTextInput(w);
+        stop_text_input(app.window());
         app.menu().suppress(); // the keys typed are no menu input
         if (!keep) return;
         const std::string t(trim(name_text_));
@@ -1568,16 +1958,22 @@ private:
             const SDL_FRect pic{kRightX, kTopY, 160, 112};
             ui.fill_round(pic.x - 1, pic.y - 1, pic.w + 2, pic.h + 2, 3, colors::kOutline);
             ui.fill(pic.x, pic.y, pic.w, pic.h, colors::kPanel);
-            draw_picture(app, pic);
-            if (!picture_tex_) ui.text_center_in(pic.x, pic.w, pic.y + 50, "No picture", colors::kDim);
-            float y = kTopY + 2;
+            picture_.draw(app.renderer(), pic, ed_, id_);
+            if (!picture_.tex) ui.text_center_in(pic.x, pic.w, pic.y + 50, "No picture", colors::kDim);
+            // The strip icon as its league page shows it: the icon, else the picture squeezed into it.
             const float tx = pic.x + pic.w + 8, tw = kRightX + kRightW - tx;
+            const SDL_FRect ico{tx, kTopY, 51 * 1.5f, 27 * 1.5f};
+            ui.fill_round(ico.x - 1, ico.y - 1, ico.w + 2, ico.h + 2, 3, colors::kOutline);
+            ui.fill(ico.x, ico.y, ico.w, ico.h, colors::kPanel);
+            icon_.draw(app.renderer(), ico, ed_, id_);
+            if (!icon_.tex && picture_.tex) SDL_RenderTexture(app.renderer(), picture_.tex, nullptr, &ico);
+            float y = ico.y + ico.h + 6;
             for (const std::string& l : Ui::wrap(ed_.title, tw)) ui.text(tx, y, l, colors::kAccent), y += 12;
             y += 4;
             for (const std::string& l : Ui::wrap("In GT Mode: " + league_title(league_on_disc(ed_.league)), tw))
                 ui.text(tx, y, l, colors::kDim), y += 11;
-            if (!ed_.prize_car.empty())
-                for (const std::string& l : Ui::wrap("Prize car: " + car_name(ed_.prize_car), tw)) ui.text(tx, y, l, colors::kDim), y += 11;
+            if (!ed_.prize_cars.empty())
+                for (const std::string& l : Ui::wrap(prize_line(ed_), tw)) ui.text(tx, y, l, colors::kDim), y += 11;
             if (ed_.field.empty()) ui.text(tx, pic.y + pic.h - 10, "No opponents yet", colors::kBad);
             return;
         }
@@ -1587,6 +1983,10 @@ private:
             const float x = 256;
             float y = kTopY + 4;
             const std::vector<data::ModEventCar>& p = race_pool(r);
+            if (r.section) { // ours: the course map with the section's start and finish, placed by a tap (issue 707)
+                render_section_map(app, ui, r, {x, y, 632 - x, kSectionRowsY - 4 - y});
+                return;
+            }
             ui.text(x, y, ed_.championship || r.opponents.empty() ? "It draws from the event's opponents:" : "It draws from its own cars:",
                     colors::kDim);
             y += 16;
@@ -1641,11 +2041,27 @@ private:
                     colors::kText);
             return;
         }
-        if (page_ == Page::Prizes && !ed_.prize_car.empty()) {
-            const int i = car_index(ed_.prize_car);
-            if (i >= 0) art_.car_icon(app, car_icon_name(cars_[size_t(i)]), SDL_FRect{kRightX + 40, 60, 220, 118});
+        if (page_ == Page::Prizes && !ed_.prize_cars.empty()) { // the prize car in focus (else the first) under the list
+            size_t k = 0;
+            if (sel_ >= 0 && sel_ < int(rows.size()) && rows[size_t(sel_)].r.x == kRightX)
+                k = std::min(size_t(std::max(0, sel_ - first_prize_row(rows))) / 2, ed_.prize_cars.size() - 1);
+            const int i = car_index(ed_.prize_cars[k].car);
+            const float top = prize_rows_end_ + 4, h = std::min(118.f, kButtonY - 6 - top);
+            if (i >= 0 && h > 40) art_.car_icon(app, car_icon_name(cars_[size_t(i)]), SDL_FRect{kRightX + 40 + (220 - h * 220 / 118) / 2, top, h * 220 / 118, h});
         }
         (void)rows;
+    }
+
+    std::string prize_line(const data::ModEventDef& d) const {
+        std::string s;
+        for (size_t i = 0; i < d.prize_cars.size(); ++i)
+            s += (i == 0 ? "" : i + 1 == d.prize_cars.size() ? " or " : ", ") + car_name(d.prize_cars[i].car);
+        return (d.prize_cars.size() > 1 ? "Prize cars: " : "Prize car: ") + s;
+    }
+    int first_prize_row(const std::vector<Row>& rows) const {
+        for (size_t i = 0; i < rows.size(); ++i)
+            if (rows[i].r.x == kRightX && rows[i].kind != Row::Kind::Button) return int(i);
+        return 0;
     }
 
     void render_summary(App& app, Ui& ui, const data::ModEventDef& d) {
@@ -1669,7 +2085,7 @@ private:
         for (const data::ModEventRace& r : d.races) races += (races.empty() ? "" : ", ") + course_name(r.course);
         line("Races", races);
         line("1st prize", money(d.prizes[0]));
-        if (!d.prize_car.empty()) line("Prize car", car_name(d.prize_car));
+        if (!d.prize_cars.empty()) line(d.prize_cars.size() > 1 ? "Prize cars" : "Prize car", prize_line(d).substr(prize_line(d).find(':') + 2));
     }
 
     // --- pointer --------------------------------------------------------------------------------
@@ -1698,6 +2114,10 @@ private:
             }
             return;
         }
+        if (h->id == kHitMap) {
+            if (click) place_on_map(app, a.x, a.y);
+            return;
+        }
         const int row = h->arg;
         const bool focused = sel_ == row;
         if (!focused) sel_ = row, armed_ = false;
@@ -1722,6 +2142,17 @@ private:
     std::vector<PickerCourse> courses_;
     std::vector<std::string> leagues_;
     std::map<std::string, int> grid_limits_;
+    std::map<std::string, float> lap_lengths_; // lap_length
+    // The race page's course map for a point-to-point section (load_section_map): the course's map and its road's centre line
+    // (checkpoint midpoints: world x, z and race distance, in distance order).
+    struct SectionMap {
+        std::string course;
+        SDL_Texture* tex = nullptr;
+        race::CourseMapImage img; // (its pixels dropped once uploaded)
+        float lap = 0;
+        std::vector<std::array<float, 3>> centre;
+        UiRect box; // where it was drawn last (UI units)
+    } map_;
     u32 max_prize_ = 0, max_bonus_ = 0;
     std::vector<data::ModEventDef> events_;
     std::vector<std::optional<game::CarFacts>> facts_; // per car, for the list's filters (stock)
@@ -1731,6 +2162,8 @@ private:
     Page page_ = Page::List;
     int sel_ = 0;
     bool armed_ = false;
+    int prize_ = 0;               // the prize car the car picker chooses (one past the list: a new one)
+    float prize_rows_end_ = kTopY; // under the prize cars' rows (their car's picture there)
 
     data::ModEventDef ed_; // the event being edited
     std::string id_;       // its file name ("" = not saved yet)
@@ -1743,10 +2176,9 @@ private:
     std::map<std::string, std::vector<Version>> versions_; // per car: the disc's variants of it
     Pick picking_ = Pick::None;
 
-    std::vector<u32> picture_; // a new picture (640 x 448), not saved yet
-    bool picture_removed_ = false, picture_tex_dirty_ = true;
-    std::string picture_host_;
-    SDL_Texture* picture_tex_ = nullptr;
+    EventPicture picture_{kPictureW, kPictureH, &data::ModEventDef::picture, ""};
+    EventPicture icon_{kIconW, kIconH, &data::ModEventDef::icon, "_icon"};
+    bool picking_icon_ = false; // the OpenPicture dialog chooses the icon
 
     bool waiting_ = false;
     menu::flow::FileDialogs::Kind dialog_ = menu::flow::FileDialogs::Kind::OpenPicture;

@@ -13,6 +13,7 @@
 #include "base/game_random.h"
 #include "menu/flow/menu_controller.h"
 #include "menu/flow/screen_transition.h"
+#include "race/camera_rig.h"
 #include "race/field.h"
 #include "race/hud.h"
 #include "race/hud_clocks.h"
@@ -28,6 +29,7 @@
 #include "race/scenery_fade.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -113,6 +115,51 @@ TEST(race_record_rank) {
     CHECK(record_speed_text(312.47, false) == "312.4km/h");
     CHECK(record_speed_text(200.0, true) == "124.2mph");
     CHECK(record_speed_text(0.0, true) == "\x7F\x7F\x7F.\x7Fmph"); // the font's dashes
+}
+
+// Gran Turismo Concept's examination message (the pod race's disqualification, concept §9.2): the 60-step delay, the
+// fade in EE singles (61 steps up, the last one past 1), the 180-step hold, the fade out (61 steps: the EE's
+// subtraction drops the step's low bits), then 240 steps or a confirm before event 1; the two-player halves' message
+// stays at the hold's end, flagged.
+TEST(race_concept_exam_message) {
+    using M = ConceptExamMessage;
+    CHECK(M::fade_in_steps() == 61);
+    CHECK(M::fade_out_steps() == 61);
+    CHECK(M::start_step() == 61 && M::held_step() == 302 && M::done_step() == 363);
+    CHECK(M::confirm_from() == 364 && M::event_step() == 604);
+    CHECK(!M::at(1, false).shown && !M::at(60, false).shown);
+    M::Look l = M::at(61, false); // started: drawn at 0 (nothing seen), the copies 30 apart
+    CHECK(l.shown && l.fade == 0.0f && M::alpha128(l.fade) == 0 && M::split(l.fade) == 30);
+    CHECK(M::at(62, false).fade == std::bit_cast<float>(M::kFadeStepBits));
+    l = M::at(121, false); // 60 steps: just below 1 (the EE's sums round toward zero)
+    CHECK(l.fade < 1.0f && l.fade > 0.99f && M::alpha128(l.fade) == 127 && M::split(l.fade) == 0);
+    l = M::at(122, false); // the 61st: past 1, the GS alpha above 0x80
+    CHECK(l.fade > 1.0f && M::alpha128(l.fade) == 130 && M::split(l.fade) == 0);
+    CHECK(M::at(301, false).fade == l.fade);
+    l = M::at(302, false); // the hold's end: exactly 1, then the fade out
+    CHECK(l.shown && !l.held && l.fade == 1.0f && M::alpha128(l.fade) == 128);
+    l = M::at(332, false); // halfway out: the copies part again
+    CHECK(l.shown && l.fade > 0.49f && l.fade < 0.51f && M::split(l.fade) >= 14 && M::split(l.fade) <= 15);
+    l = M::at(361, false);
+    CHECK(l.shown && l.fade > 0.0f && M::alpha128(l.fade) == 2 && M::split(l.fade) == 29);
+    l = M::at(362, false); // the last step drawn: just above 0
+    CHECK(l.shown && l.fade > 0.0f && l.fade < 1e-4f && M::alpha128(l.fade) == 0);
+    CHECK(!M::at(363, false).shown && !M::at(5000, false).shown);
+    // Two players: held from the hold's end on, never fading.
+    CHECK(!M::at(301, true).held && M::at(301, true).shown);
+    l = M::at(302, true);
+    CHECK(l.shown && l.held && l.fade == 1.0f);
+    l = M::at(100000, true);
+    CHECK(l.shown && l.held && l.fade == 1.0f);
+    // The game's wide mode: the text at 0.75 x on the 16:9 screen (1.5 x 0.75 frame units across per glyph unit, as
+    // 4:3), in the frame kept 4:3 in the middle; 4:3 and a side-by-side half keep the glyphs' size.
+    const SDL_FRect full{0, 0, 640, 360};
+    CHECK(M::text_frame(full, false).w == 640.0f);
+    SDL_FRect t = M::text_frame(full, true);
+    CHECK(t.x == 80.0f && t.y == 0.0f && t.w == 480.0f && t.h == 360.0f);
+    CHECK(t.w / 640.0f == 0.75f * full.w / 640.0f);
+    t = M::text_frame(SDL_FRect{320, 0, 320, 360}, true); // player 2's half
+    CHECK(t.x == 240.0f && t.w == 480.0f);
 }
 
 TEST(race_retry_lock) {
@@ -417,13 +464,59 @@ TEST(race_replay_broadcast_onboard_cut) {
     CHECK(shot.onboard && shot.on_partner && d.onboard_cut() && d.camera_fresh() && !d.settling());
     for (int i = 1; i < 300; ++i) shot = d.update(10.0f + float(i) * 0.1f, 1, {10, 0, 0}, 1.0 / 60, 16.0f / 9.0f);
     CHECK(shot.onboard && shot.on_partner && !d.onboard_cut() && !d.camera_fresh());
-    d.target_set();
+    d.target_set(false); // the followed car's battle begins or ends: the turn goes on
+    shot = d.update(39, 1, {39, 0, 0}, 1.0 / 60, 16.0f / 9.0f);
+    CHECK(shot.onboard && shot.on_partner && d.on_partner());
+    d.target_set(true); // another car
     shot = d.update(40, 1, {40, 0, 0}, 1.0 / 60, 16.0f / 9.0f);
     CHECK(!shot.onboard && !d.on_board() && shot.record == 0);
     // Past its end with no record and no other lap variant: on board, the followed car's in-car view.
     d.update(950, 1, {950, 0, 0}, 1.0 / 60, 16.0f / 9.0f);
     shot = d.update(951, 1, {951, 0, 0}, 1.0 / 60, 16.0f / 9.0f);
     CHECK(d.on_board() && !shot.on_partner && shot.procedural == 4 && d.procedural_shot().mount == 0);
+}
+
+// Mode 2's on-board cut rides the partner's car with the eye inside its nose: GT3's on-board
+// mounts skip the car the camera is on, so the camera reports it on board that car (issue 426).
+TEST(race_replay_onboard_cut_hides_ridden_car) {
+    GtrcScript one = script_of({trackside(1000, 1900, 0, 30)});
+    u32 seed = 1;
+    for (;; ++seed) { // a seed whose first draw cuts on board
+        GameRandom q;
+        q.x = seed;
+        q.next();
+        if (q.rand01() < 0.07f) break;
+    }
+    auto rig_after_cut = [&](bool with_partner, CameraRig& c, ReplayDirector& d) {
+        d.set_view_mode(2);
+        d.set_pair(true);
+        d.seed(seed);
+        c.set_replay_director(&d);
+        c.set_mode(CameraMode::Tv);
+        sim::VehicleSetup setup;
+        sim::VehicleState s, partner;
+        partner.position = {0, 0, 8};
+        const ReplayDirector::Pair pair{{0, 0, 0}, {0, 0, 8}};
+        c.set_track_distance(10);
+        c.set_lap(1);
+        c.set_replay_aim({0, 0, 4}, &pair, with_partner ? &partner : nullptr, 4.0f);
+        c.update(s, setup, PadState{}, 1.0 / 60.0);
+    };
+    {
+        ReplayDirector d(&one);
+        CameraRig c;
+        rig_after_cut(true, c, d);
+        CHECK(c.replay_on_board() && c.replay_on_partner());
+        // Not the live views: the in-car view is the own car's, not the partner's.
+        c.set_mode(CameraMode::Bumper);
+        CHECK(!c.replay_on_board() && !c.replay_on_partner() && c.hides_car());
+    }
+    { // no partner state to mount on: the cut rides the followed car
+        ReplayDirector d(&one);
+        CameraRig c;
+        rig_after_cut(false, c, d);
+        CHECK(c.replay_on_board() && !c.replay_on_partner());
+    }
 }
 
 // The lap counter and the lap variants; the records the game finds at a distance (presentation §H6).
@@ -1111,12 +1204,60 @@ TEST(race_replay_record_dissolve) {
 }
 
 TEST(race_exit_wash) {
-    // The race exit's delayed fade-out: nothing for 10 frames, then grey 0.1 at alpha 0.5 a frame.
+    // The race exit's delayed fade-out: nothing for 10 frames, then grey 0.1 at alpha 0.5 a frame,
+    // and black on frame 18, the last one shown before what follows cuts in.
     using menu::flow::ScreenTransition;
     CHECK(ScreenTransition::delay_fadeout_cover(0).a == 0 && ScreenTransition::delay_fadeout_cover(10).a == 0);
     SDL_FColor w = ScreenTransition::delay_fadeout_cover(11);
     CHECK(near(w.a, 0.5f) && near(w.r, 12.8f / 255.0f) && w.r == w.g && w.g == w.b);
-    CHECK(near(ScreenTransition::delay_fadeout_cover(18).a, 1.0f - 1.0f / 256.0f));
+    w = ScreenTransition::delay_fadeout_cover(17);
+    CHECK(near(w.a, 1.0f - 1.0f / 128.0f) && w.r > 0);
+    w = ScreenTransition::delay_fadeout_cover(18);
+    CHECK(w.a == 1 && w.r == 0 && w.g == 0 && w.b == 0);
+}
+
+TEST(menu_fadeout_ends_black) {
+    // The Fadeout's wash alone leaves the picture short of black; cover() (the frame before what
+    // follows loads) makes it black from then on, the "still loading" square still blinking.
+    using menu::flow::ScreenTransition;
+    SDL_Surface* surface = SDL_CreateSurface(640, 448, SDL_PIXELFORMAT_RGBA32);
+    SDL_Renderer* r = surface ? SDL_CreateSoftwareRenderer(surface) : nullptr;
+    CHECK(r != nullptr);
+    if (!r) {
+        SDL_DestroySurface(surface);
+        return;
+    }
+    auto lit = [&](int x, int y) {
+        SDL_FlushRenderer(r);
+        const auto* p = static_cast<const unsigned char*>(surface->pixels) + y * surface->pitch + x * 4;
+        return (p[0] | p[1] | p[2]) != 0;
+    };
+    auto white = [&] {
+        SDL_SetRenderDrawColor(r, 255, 255, 255, 255);
+        SDL_RenderClear(r);
+    };
+    const SDL_FRect all{0, 0, 640, 448};
+    ScreenTransition t;
+    white();
+    t.start(menu::flow::TransitionType::Fadeout);
+    for (int i = 0; i < 100; ++i) t.draw_frame(r, all);
+    CHECK(lit(320, 224));
+    t.cover();
+    t.draw_frame(r, all);
+    CHECK(!lit(0, 0) && !lit(320, 224) && !lit(639, 447));
+    bool square = false, stays = true;
+    for (int i = 0; i < 200; ++i) { // past the 180 frames before the square
+        t.draw_frame(r, all);
+        square = square || lit(28, 28);
+        stays = stays && !lit(320, 224);
+    }
+    CHECK(square && stays);
+    white(); // a new transition is not covered
+    t.start(menu::flow::TransitionType::Fadeout);
+    t.draw_frame(r, all);
+    CHECK(lit(320, 224));
+    SDL_DestroyRenderer(r);
+    SDL_DestroySurface(surface);
 }
 
 TEST(race_time_trial_finish) {
@@ -1552,13 +1693,19 @@ TEST(hud_top_blocks_beside_touch_controls) {
 
 // The scenery's fades between visibility lists (race::SceneryFade): the first frame, a camera cut
 // and the first list after none switch at once; a node that joins fades in over kSeconds and one
-// that leaves fades out, in groups of 1/16 steps; the list's order is kept; no list = every node.
+// that leaves fades out, in groups of 1/16 steps, the leaving ones in groups of their own (drawn on
+// the dither's other end, DrawItem::fade_leaving); the list's order is kept; no list = every node.
 TEST(race_scenery_fade) {
     using race::SceneryFade;
     auto weight = [](const SceneryFade& f, u16 n) {
         for (const SceneryFade::Group& g : f.faded())
             if (std::find(g.nodes.begin(), g.nodes.end(), n) != g.nodes.end()) return g.weight;
         return 0.0f;
+    };
+    auto leaving = [](const SceneryFade& f, u16 n) {
+        for (const SceneryFade::Group& g : f.faded())
+            if (std::find(g.nodes.begin(), g.nodes.end(), n) != g.nodes.end()) return g.leaving;
+        return false;
     };
     auto settled = [](const SceneryFade& f) {
         for (const SceneryFade::Group& g : f.faded())
@@ -1574,6 +1721,7 @@ TEST(race_scenery_fade) {
     CHECK((*f.solid() == std::vector<u16>{2, 5}));
     CHECK(weight(f, 7) == 3.0f / SceneryFade::kLevels);  // 1/6 of the way in
     CHECK(weight(f, 9) == 13.0f / SceneryFade::kLevels); // 1/6 of the way out
+    CHECK(!leaving(f, 7) && leaving(f, 9));
     f.update(&a, {2, 0, 0}, step); // back: 9 rejoins at its weight, 7 leaves again
     CHECK(*f.solid() == a && settled(f));
     f.update(&b, {3, 0, 0}, step);

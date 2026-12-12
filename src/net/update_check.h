@@ -18,15 +18,18 @@
 namespace gt3r::net {
 
 // Which update dialog applies (docs/dev/ONLINE.md "Versions and updates"): Required when this
-// game is below min_online (no relay sessions), Available when a newer release exists.
+// game is below min_online (no relay sessions), Available when a newer release exists. `launcher`:
+// started by a launcher that installs updates itself (RECOMPLAUNCHER=1, platform/launcher.h), which
+// hears only of Required, never of a newer release online play doesn't need.
 enum class UpdatePrompt : u8 { None, Available, Required };
-UpdatePrompt update_prompt(const GameVersion& ours, const GameVersion& latest, const GameVersion& min_online);
+UpdatePrompt update_prompt(const GameVersion& ours, const GameVersion& latest, const GameVersion& min_online,
+                           bool launcher = false);
 // The release a prompt is about: latest (min_online when the server names no latest).
 GameVersion prompt_version(const GameVersion& latest, const GameVersion& min_online);
 // The prompt at startup (or when a check answers), shown once per release: unless the player
 // chose Later for this release or a newer one (`dismissed`, 0.0.0: never).
 bool show_startup_prompt(const GameVersion& ours, const GameVersion& latest, const GameVersion& min_online,
-                         const GameVersion& dismissed);
+                         const GameVersion& dismissed, bool launcher = false);
 
 // Release downloads (docs/dev/ONLINE.md "Versions and updates"). Each GitHub Release carries
 // copies of its packages under stable names, so ".../releases/latest/download/<name>" is always
@@ -59,8 +62,11 @@ public:
     VersionCheck(const VersionCheck&) = delete;
     VersionCheck& operator=(const VersionCheck&) = delete;
 
-    // Starts a check (an earlier one still running is abandoned).
-    void start(const std::string& server, const GameVersion& ours, RvPlatform platform, int timeout_ms = 3000);
+    // Starts a check (an earlier one still running is abandoned). With a game tag (another app on the
+    // engine: docs/dev/ONLINE.md "Other games on one relay") it asks for that game's versions; a relay
+    // that answers without the tag's id (one without games) counts as no answer.
+    void start(const std::string& server, const GameVersion& ours, RvPlatform platform, int timeout_ms = 3000,
+               std::optional<GameTag> tag = std::nullopt);
     bool running() const;
     std::optional<Result> take(); // the answer, once (nullopt while running or when none started)
 

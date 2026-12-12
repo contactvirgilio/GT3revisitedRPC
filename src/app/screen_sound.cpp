@@ -57,9 +57,7 @@ public:
             mixer.set_reverb(mixer.reverb_mode() == SpuReverb::Off ? SpuReverb::StudioC : SpuReverb::Off, 0x0FFF,
                              0x0FFF);
         if (m.pressed(PadButton::L2))
-            mixer.set_interpolation(mixer.interpolation() == VoiceMixer::Interpolation::Gaussian
-                                        ? VoiceMixer::Interpolation::Cubic
-                                        : VoiceMixer::Interpolation::Gaussian);
+            mixer.set_interpolation(VoiceMixer::Interpolation((int(mixer.interpolation()) + 1) % 3));
 
         // Engine simulation: throttle from Cross pressure, rpm chases a
         // throttle-dependent target with a rev limiter.
@@ -93,12 +91,14 @@ public:
         const VoiceMixer& mx = app.audio().voices();
         std::snprintf(hint, sizeof(hint), "%d voices  reverb %s  %s", mx.active_voices(),
                       SpuReverb::mode_name(mx.reverb_mode()),
-                      mx.interpolation() == VoiceMixer::Interpolation::Gaussian ? "gauss" : "cubic");
+                      mx.interpolation() == VoiceMixer::Interpolation::Gaussian ? "gauss"
+                      : mx.interpolation() == VoiceMixer::Interpolation::Cubic  ? "cubic"
+                                                                                : "sinc");
         ui.header("SOUND TEST", hint);
         if (!error_.empty()) ui.text(10, 30, error_, colors::kBad);
         render_effects(ui);
         render_engine(ui);
-        ui.footer("Sq play O stop X throttle </>/L1/R1 car Start variant Sel view R2 rev L2 interp");
+        ui.footer("{Square} play  {Circle} stop  {Cross} throttle  {Left/Right}/{L1}/{R1} car  {Start} variant  {Select} view  {R2} rev  {L2} interp");
     }
 
 private:
@@ -273,7 +273,7 @@ private:
         // Throttle and bank levels.
         const float bx = x0 + 196, bw = Ui::kWidth - bx - 12;
         const auto& st = engine_.state();
-        ui.text(bx, 64, "throttle (Cross)", colors::kDim);
+        ui.text(bx, 64, "throttle ({Cross})", colors::kDim);
         ui.bar(bx, 76, bw, 6, throttle_, colors::kAccent);
         ui.text(bx, 90, "engine bank", colors::kDim);
         ui.bar(bx, 102, bw, 6, st.level[0] / float(EngineSound::kMaxLevel), colors::kGood);

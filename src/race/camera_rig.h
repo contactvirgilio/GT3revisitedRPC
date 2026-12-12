@@ -36,6 +36,11 @@ struct TvCamera {
 };
 const char* camera_mode_name(CameraMode m);
 
+// The up axis of a view looking along `f` (unit) whose full-roll up is `u` (unit, across f),
+// rolled with `share` (0..1) of that roll about f and levelled out of the rest: 1 gives `u`, 0
+// the up of a level view along f. Pitch is untouched. (Custom cameras' body roll, [vr] body_roll.)
+render::Vec3 roll_share_up(const render::Vec3& f, const render::Vec3& u, float share);
+
 // GT3's pre-race shot (presentation §B3), by C = frames left to the start signal of a
 // standing-start hold: shown in every live view while C is 60 or more, at
 // t = 1 - (C - 60) / 600, with a 1 s dissolve from the last picture when C - 60 is 120 or 60
@@ -80,6 +85,11 @@ public:
     // the car model's frame (x right, y up, z back; origin at the wheelbase midpoint on the body's
     // lowest point). Defaults are GT3's fallbacks.
     void set_car_points(const render::Vec3& p0, const render::Vec3& p1) { point_[0] = p0, point_[1] = p1; }
+    // The points of the car the camera is on, from its GTCI mounts (car_camera_mounts): mount 0
+    // in-car, mount 1 the chase; GT3's fallbacks with fewer than two. GT3's driver's camera reads
+    // the table of the car it rides (OnBoardCamera +0x15C -> that car's model), so a replay's or
+    // the Preview's driver's view on an opponent sits at that car's eye, not the player's.
+    void set_car_mounts(const std::vector<CarMount>& mounts);
     // L1 held: look back (heading + pi, pitch negated; ours, the far chase and roof, turned
     // round too); no mirror while held.
     void set_look_back(bool on) { look_back_ = on; }
@@ -103,10 +113,11 @@ public:
     render::Vec3 mirror_eye() const { return mode_ == CameraMode::Custom ? mirror_eye_ : eye_; }
     render::Mat4 mirror_view() const { return mode_ == CameraMode::Custom ? mirror_view_ : view_; }
     float mirror_fovy() const { return mode_ == CameraMode::Custom ? mirror_fovy_ : fovy_; }
+    static constexpr render::Vec3 kFallbackPoint0{0, -0.8f, 0}, kFallbackPoint1{0, -1.5f, -6.0f}; // (no GTCI points)
     static constexpr float kLookStart = 0.2f, kLookFull = 0.5f; // the stick's reach: turn from, full turn at
     static constexpr float kLookRate = 14.0f;                   // the ease (1/s; 95 % in about 0.2 s)
     static constexpr float kLookMirror = 0.35f;                 // turned past this (radians): no mirror
-    // GT3's pre-race shot (starting camera, cameras/start.cam): while `on`, the camera follows the
+    // GT3's pre-race shot (StartingCamera, cameras/start.cam): while `on`, the camera follows the
     // file's record 0 in the car's frame as t goes 0 -> 1 (eye, target and zoom curves).
     void set_intro(bool on, float t) { intro_ = on, intro_t_ = t; }
     // cameras/start.cam's record (without it: a straight move from 30 m ahead to the front corner).
@@ -130,6 +141,21 @@ public:
     void snap(const sim::VehicleState& s);
     // Advance smoothing and orbit controls; `s` is the interpolated render state.
     void update(const sim::VehicleState& s, const sim::VehicleSetup& setup, const PadState& pad, double dt);
+    // Photo mode (race/photo_camera.h): the eye, view, zoom and focus distance set from outside;
+    // update() keeps them and the eye counts as off every car (no on-board views, no haze). The
+    // first call keeps the view it replaces; clear_free_view() puts it back.
+    void set_free_view(const render::Vec3& eye, const render::Mat4& view, float fovy, float focus);
+    void clear_free_view();
+    bool free_view() const { return free_.has_value(); }
+    // The view as placed (ours: the video export draws its renders between the last two frames'
+    // and puts this back): eye, view and zoom; nothing else changes.
+    struct Pose {
+        render::Vec3 eye;
+        render::Mat4 view;
+        float fovy = 0.8f;
+    };
+    Pose pose() const { return {eye_, view_, fovy_}; }
+    void set_pose(const Pose& p) { eye_ = p.eye, view_ = p.view, fovy_ = p.fovy; }
     bool handle_event(const SDL_Event& e);
 
     render::Vec3 eye() const { return eye_; }
@@ -163,20 +189,20 @@ public:
     int replay_record() const { return director_record_; }
     // The camera is a course shot whose record has the heat haze flag (ReplayDirector::Shot::haze;
     // never the live views, the procedural cameras or a turn on board).
-    bool replay_haze() const { return mode_ == CameraMode::Tv && director_haze_; }
+    bool replay_haze() const { return !free_ && mode_ == CameraMode::Tv && director_haze_; }
     int tv_index() const { return tv_active_; }
     // The eye is in the car: own car hidden, mirror, in-car HUD and sounds. Not during the
     // pre-race shot, which looks at the car from outside (GT3 draws it with the chase HUD). A
     // custom camera is when it hides the car.
     bool onboard() const {
-        if (intro_) return false;
+        if (intro_ || free_) return false;
         if (mode_ == CameraMode::Custom) return custom() && custom()->car == CustomCamera::OwnCar::Hidden;
         return mode_ == CameraMode::Bumper || mode_ == CameraMode::Roof;
     }
     // The player's own car body is not drawn now: the in-car views and a custom camera whose car
     // is hidden.
     bool hides_car() const {
-        if (intro_) return false;
+        if (intro_ || free_) return false;
         if (mode_ == CameraMode::Custom) {
             const CustomCamera* c = custom();
             return c && c->car == CustomCamera::OwnCar::Hidden; // (none left: the chase fallback draws the car)
@@ -218,13 +244,15 @@ public:
     // The driver's eye in the car model's frame (x right, y up, z back, from the body origin):
     // where a custom camera's offset is measured from.
     render::Vec3 driver_eye() const { return point_[0] * -1.0f; }
-    // The followed car's bonnet-camera mounts (race/hood_camera.h): a Mount::Hood custom
+    // The followed car's bonnet-camera mounts and roof seat (race/hood_camera.h): a Mount::Hood or Mount::Roof custom
     // camera's seat. Rebound by the screen when the camera's car changes.
     void set_hood_profile(const HoodCameraProfile& p) { hood_profile_ = p, last_cut_.reset(); }
     const HoodCameraProfile& hood_profile() const { return hood_profile_; }
-    // The replay camera is one of view mode 1's on-board car mounts (in-car, a bumper, the
-    // driver's head): the followed car is not drawn.
-    bool replay_on_board() const { return mode_ == CameraMode::Tv && replay_on_board_; }
+    // The replay camera is on board a car: one of view mode 1's on-board car mounts (in-car, a
+    // bumper, the driver's head) or mode 2's on-board cut. The car it rides is not drawn: the
+    // followed car, or for mode 2's cut its battle partner (replay_on_partner).
+    bool replay_on_board() const { return !free_ && mode_ == CameraMode::Tv && replay_on_board_; }
+    bool replay_on_partner() const { return replay_on_board() && replay_on_partner_; }
     // The camera's kind for the race sounds (GT3's camera manager type over the camera's own
     // kind): the in-car views, the replay's car mounts (on board or outside: view mode 1's mounts,
     // mode 2's on-board cut) are car-mounted; the chase views chase; every other camera, and the
@@ -250,7 +278,7 @@ public:
         gt3_far = far;
         far_plane = far > 0 ? far / backdrop_scale : kFarPlane;
     }
-    // GT3's near plane at this view's zoom (presentation §G: 0.1 x 0.7002 x the zoom),
+    // GT3's near plane at this view's zoom (presentation §G: 0.1 x 0.7002 (0x350744) x the zoom),
     // where its VU clips at the guard band (render::DrawOptions::guard_near).
     float gt3_near() const { return 0.1f * 0.7002f * 0.7f * ReplayDirector::kYScale / std::tan(fovy_ * 0.5f); }
 
@@ -259,6 +287,13 @@ private:
 
     CameraMode mode_ = CameraMode::Bumper; // GT3's default view: in-car (both halves in 2P)
     render::Vec3 eye_{0, 2, 5};
+    // Photo mode: the view the free one replaced (eye, view, zoom, focus), put back by clear_free_view().
+    struct Kept {
+        render::Vec3 eye;
+        render::Mat4 view;
+        float fovy, focus;
+    };
+    std::optional<Kept> free_;
     render::Mat4 view_;
     float fovy_ = 0.8f;
     bool snapped_ = false;
@@ -268,12 +303,12 @@ private:
     // spring 20 e - 10 w (semi-implicit Euler).
     float lag_yaw_ = 0, lag_yaw_w_ = 0, lag_yaw_acc_ = 0, lag_pitch_ = 0, lag_pitch_w_ = 0;
     double lag_time_ = 0;
-    render::Vec3 point_[2] = {{0, -0.8f, 0}, {0, -1.5f, -6.0f}};
+    render::Vec3 point_[2] = {kFallbackPoint0, kFallbackPoint1};
     bool look_back_ = false;
     float look_x_ = 0, look_y_ = 0; // the look's stick (set_look)
     float look_ = 0;                // its eased turn (radians, + right)
     bool mirror_ = true;
-    // In-car vibration (GT3's on-board camera shakers): random kicks scaled by the tyres' slip,
+    // In-car vibration (GT3's OnBoardCamera shakers): random kicks scaled by the tyres' slip,
     // through a lag, stepped at 60 Hz; see update().
     struct Shaker {
         float v = 0, x = 0, u_prev = 0;
@@ -306,6 +341,7 @@ private:
     // Mode 1's procedural camera of the current cut (the director's cut serial), stepped at 60 Hz.
     ProceduralCamera proc_;
     bool replay_on_board_ = false;
+    bool replay_on_partner_ = false; // mode 2's on-board cut rides the partner's car
     bool replay_car_mount_ = false; // a car mount (procedural, inside or out) or mode 2's on-board cut
     // The eye's motion: the last update's eye and cut (eye_velocity).
     render::Vec3 eye_velocity_{}, last_eye_{};

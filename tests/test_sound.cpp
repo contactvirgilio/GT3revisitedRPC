@@ -183,6 +183,153 @@ TEST(sound_mixer_bus_gains) {
     CHECK(m.bus_gain(VoiceBus::Music) == 1.0f && m.bus_gain(VoiceBus::Effects) == 1.0f);
 }
 
+TEST(sound_mixer_volume_at_once_and_spare_voices) {
+    // A constant looping sample, hard left.
+    Bytes loop;
+    put_frame(loop, 1, 0x06);
+    put_frame(loop, 1, 0x03);
+    VoiceParams p;
+    p.data = std::make_shared<const Bytes>(loop);
+    p.vol_l = 0x3FFF;
+    p.vol_r = 0;
+    // Eased (the default): half the level 20 samples after the change is still on its way down.
+    // At once: the next sample has it.
+    for (bool ramp : {true, false}) {
+        VoiceMixer m;
+        m.set_master_volume(1.0f);
+        m.set_volume_ramp(ramp);
+        CHECK(m.volume_ramp() == ramp);
+        const VoiceId v = m.key_on(p);
+        std::vector<s16> out(2 * 2000);
+        m.mix(out.data(), 2000);
+        const int full = out[2 * 1999];
+        m.set_volume(v, 0x2000, 0);
+        m.mix(out.data(), 20);
+        const int after = out[2 * 19];
+        if (ramp) CHECK(after > full * 3 / 4);
+        else CHECK(std::abs(after - full / 2) <= 2);
+    }
+    // key_on hands out 46 voices; the two spares are keyed only by key_on_spare.
+    VoiceMixer m;
+    for (int i = 0; i < VoiceMixer::kVoices; ++i) CHECK(m.key_on(p).valid());
+    CHECK(m.key_on(p).valid()); // (a 47th steals one of the 46, never a spare)
+    CHECK(m.active_voices() == VoiceMixer::kVoices);
+    const VoiceId s0 = m.key_on_spare(0, p), s1 = m.key_on_spare(1, p);
+    CHECK(s0.valid() && s1.valid() && m.playing(s0) && m.playing(s1));
+    CHECK(!m.key_on_spare(2, p).valid());
+    CHECK(m.active_voices() == VoiceMixer::kVoices + VoiceMixer::kSpareVoices);
+    const VoiceId again = m.key_on_spare(0, p); // cuts what spare 0 played
+    CHECK(again.valid() && !m.playing(s0) && m.playing(again));
+}
+
+TEST(sound_mixer_voice_limit) {
+    Bytes loop;
+    put_frame(loop, 1, 0x06);
+    put_frame(loop, 1, 0x03);
+    VoiceParams p;
+    p.data = std::make_shared<const Bytes>(loop);
+    VoiceMixer m;
+    CHECK(m.voice_limit() == VoiceMixer::kVoices);
+    m.set_voice_limit(1000); // clamped
+    CHECK(m.voice_limit() == VoiceMixer::kMaxVoices);
+    for (int i = 0; i < VoiceMixer::kMaxVoices; ++i) CHECK(m.key_on(p).valid());
+    CHECK(m.active_voices() == VoiceMixer::kMaxVoices);
+    CHECK(m.key_on(p).valid()); // steals; the spares stay free
+    CHECK(m.active_voices() == VoiceMixer::kMaxVoices);
+    CHECK(m.key_on_spare(1, p).valid());
+    CHECK(m.active_voices() == VoiceMixer::kMaxVoices + 1);
+    m.set_voice_limit(0);
+    CHECK(m.voice_limit() == VoiceMixer::kVoices);
+}
+
+TEST(sound_mixer_sinc_rejects_alias_on_pitch_up) {
+    // Samples alternating +0x3000 / -0x3000 (the source's Nyquist), played at 3.5x the output rate:
+    // nothing of it belongs in the output band. Sinc's pitch band low-passes it away; cubic folds
+    // most of it back as an audible alias.
+    Bytes loop;
+    auto frame = [&](u8 flags) {
+        loop.push_back(0x00);
+        loop.push_back(flags);
+        for (int i = 0; i < 14; ++i) loop.push_back(0xD3); // nibbles 3, -3, 3, -3, ...
+    };
+    frame(0x06);
+    frame(0x03);
+    VoiceParams p;
+    p.data = std::make_shared<const Bytes>(loop);
+    p.pitch = 0x3C00; // about 3.5x after the 44.1 to 48 kHz step
+    p.vol_r = 0;
+    auto rms = [&](VoiceMixer::Interpolation mode) {
+        VoiceMixer m;
+        m.set_master_volume(1.0f);
+        m.set_interpolation(mode);
+        m.key_on(p);
+        std::vector<s16> out(2 * 4800);
+        m.mix(out.data(), 4800);
+        double e = 0;
+        for (int n = 2400; n < 4800; ++n) e += double(out[2 * n]) * out[2 * n];
+        return std::sqrt(e / 2400);
+    };
+    const double cubic = rms(VoiceMixer::Interpolation::Cubic), sinc = rms(VoiceMixer::Interpolation::Sinc);
+    std::printf("    alias rms: cubic %.1f, sinc %.1f\n", cubic, sinc);
+    CHECK(cubic > 100);
+    CHECK(sinc < cubic / 30); // at least ~30 dB less
+}
+
+// Not a check: the mixing cost of each mode, printed for comparing devices (64 sounding voices,
+// one second of output).
+TEST(sound_mixer_interpolation_cost) {
+    Bytes loop;
+    put_frame(loop, 1, 0x06);
+    put_frame(loop, 1, 0x03);
+    VoiceParams p;
+    p.data = std::make_shared<const Bytes>(loop);
+    p.pitch = 0x1800;
+    for (auto mode : {VoiceMixer::Interpolation::Gaussian, VoiceMixer::Interpolation::Cubic,
+                      VoiceMixer::Interpolation::Sinc}) {
+        VoiceMixer m;
+        m.set_voice_limit(64);
+        m.set_interpolation(mode);
+        for (int i = 0; i < 64; ++i) m.key_on(p);
+        std::vector<s16> out(2 * 1024);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int b = 0; b < 47; ++b) m.mix(out.data(), 1024);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("    %s: %.2f ms per second of audio, 64 voices\n",
+                    mode == VoiceMixer::Interpolation::Gaussian ? "gaussian"
+                    : mode == VoiceMixer::Interpolation::Cubic  ? "cubic   "
+                                                                : "sinc    ",
+                    ms);
+        CHECK(m.active_voices() == 64);
+    }
+}
+
+TEST(sound_mixer_interpolation_modes_keep_level) {
+    // A constant looping sample played off-pitch: every filter passes DC at full level.
+    Bytes loop;
+    put_frame(loop, 1, 0x06);
+    put_frame(loop, 1, 0x03);
+    VoiceParams p;
+    p.data = std::make_shared<const Bytes>(loop);
+    p.pitch = 0x0C37;
+    p.vol_r = 0;
+    int level[3] = {};
+    const VoiceMixer::Interpolation modes[3] = {VoiceMixer::Interpolation::Gaussian, VoiceMixer::Interpolation::Cubic,
+                                                VoiceMixer::Interpolation::Sinc};
+    for (int k = 0; k < 3; ++k) {
+        VoiceMixer m;
+        m.set_master_volume(1.0f);
+        m.set_interpolation(modes[k]);
+        m.key_on(p);
+        std::vector<s16> out(2 * 2000);
+        m.mix(out.data(), 2000);
+        level[k] = out[2 * 1999];
+        CHECK(out[2 * 1999 + 1] == 0);
+    }
+    CHECK(level[0] != 0);
+    CHECK(std::abs(level[1] - level[0]) <= std::abs(level[0]) / 50 + 2);
+    CHECK(std::abs(level[2] - level[0]) <= std::abs(level[0]) / 50 + 2);
+}
+
 TEST(sound_mixer_pitch) {
     // A repeating 4-frame square wave (2 frames high, 2 low): period 112
     // samples at unity pitch. Game pitch 0x2000 is 88.2 kHz, i.e. SPU2 pitch
@@ -289,6 +436,34 @@ TEST(sound_engine_model) {
     es.stop(m);
     m.mix(buf.data(), 800);
     CHECK(m.active_voices() == 0);
+}
+
+// A race's cars share their engine banks (EngineBanks): each file parsed once, and the same banks as a car's own.
+TEST(sound_engine_banks_shared) {
+    Disc* disc = test::any_region_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    Vfs vfs(&disc->volume());
+    EngineBanks banks;
+    EngineSound own, first, second;
+    CHECK(own.load(vfs, 1, 0));
+    CHECK(first.load(vfs, 1, 0, nullptr, {}, &banks));
+    const size_t files = banks.size();
+    CHECK(second.load(vfs, 1, 0, nullptr, {}, &banks));
+    CHECK(files > 0 && banks.size() == files);
+    CHECK(first.engine_bank() && first.engine_bank() == second.engine_bank());
+    CHECK(first.exhaust_bank() == second.exhaust_bank());
+    CHECK(own.engine_bank() && own.engine_bank() != first.engine_bank());
+    if (own.engine_bank() && first.engine_bank()) CHECK(*own.engine_bank()->adpcm == *first.engine_bank()->adpcm);
+    EngineUnit wind, wind2, missing;
+    CHECK(wind.load(vfs, EngineUnit::kWindBank, nullptr, &banks));
+    CHECK(wind2.load(vfs, EngineUnit::kWindBank, nullptr, &banks));
+    CHECK(wind.bank() && wind.bank() == wind2.bank());
+    const size_t with_wind = banks.size();
+    std::string err;
+    CHECK(!missing.load(vfs, "sound/no-such-bank", &err, &banks));
+    CHECK(!err.empty() && banks.size() == with_wind); // a missing file is not kept
+    banks.clear(); // the next start's: the cars keep theirs
+    CHECK(first.loaded() && first.engine_bank() == second.engine_bank());
 }
 
 // The output device setting on SDL's dummy driver (one device): a device that isn't connected

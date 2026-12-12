@@ -58,7 +58,7 @@ struct HudData {
     float speed_kmh = 0;
     float rpm = 0;
     float rev_limit_rpm = 7000; // tach scale and red band
-    float shift_rpm = 6800;     // red band start, shift light
+    float shift_rpm = 6800;     // red band start, shift light (0: neither, a car that never shifts)
     float top_speed_kmh = 250;  // estimate; selects the speedometer scale
     bool imperial = false;      // mph (NTSC-U): speed_120mp/160mp/200mp faces, "mph" label
     bool has_turbo = false;     // boost meter shown
@@ -86,6 +86,10 @@ struct HudData {
     bool pole_icon = false;
     bool finished = false;  // the followed car has finished: the Lap line goes (with the list or Last)
     bool wrong_way = false;
+    // Another of the car's messages, in WRONG WAY's place (Gran Turismo Concept's pod prompts, concept §9.2: messages
+    // 0x10 in amber and 0x11 in red), as game text; "" none.
+    std::string car_message;
+    bool car_message_red = false;
     int total_laps = 0;     // race: laps to run (0 = time trial)
     int position = 0, cars = 0; // race: current position of `cars`
     double countdown = -1;  // race: seconds to the start (> 0), 0 = "GO", < 0 = none
@@ -95,6 +99,9 @@ struct HudData {
     // Mini-map: world x/z of the player and of the other cars.
     float player_x = 0, player_z = 0;
     std::vector<std::pair<float, float>> others;
+    // Ours: a point-to-point section's start and finish (world x, z) on the mini-map (issue 707).
+    bool section = false;
+    float section_start_x = 0, section_start_z = 0, section_finish_x = 0, section_finish_z = 0;
     bool split = false;      // 2P half (racemode 7 layout)
     double finish_t = -1;    // seconds since this player finished (FINISH / PLAYER n WIN! for 4 s)
     int winner_player = 0;   // 2P: 1/2 = this half's player won
@@ -130,7 +137,17 @@ struct HudData {
     std::vector<EventDisplay::Message> events;
     bool event_icon = false;
     float event_icon_dx = 0, event_icon_dy = 0;
+    // The logger display (Hud::draw_logger): the pedals a frame ago (< 0: none; Gran Turismo Concept's monitor fades between
+    // them and now), and for a car of drive layout 7 (Concept's hybrid system) its store's share of the capacity and
+    // whether its flow display is at 0 or above (charging or idle).
+    float throttle_prev = -1, brake_prev = -1;
+    bool hybrid = false;
+    float hybrid_level = 0;
+    bool hybrid_charging = true;
 };
+
+// A race place as the HUD's rank font draws it: "1st", "2nd", "3rd", "4th" .. "11th", "12th", "13th", "21st", "32nd".
+std::string rank_ordinal(int n);
 
 class Hud {
 public:
@@ -167,6 +184,8 @@ public:
     void draw_replay_pause(SDL_Renderer* r, int selected, const SDL_FRect* viewport = nullptr, bool four_three = false);
     // `viewport` (UI coordinates): draw into that rectangle instead of the whole screen (split screen).
     void draw(SDL_Renderer* r, const HudData& d, const SDL_FRect* viewport = nullptr);
+    // The Analyzer's REPLAY: the logger display's rows (HudMode::Logger) for one car, `dx` frame units to the right.
+    void draw_logger(SDL_Renderer* r, const HudData& d, float dx = 0, const SDL_FRect* viewport = nullptr);
     text::GameFonts& fonts() { return fonts_; }
     const text::GameFonts& fonts() const { return fonts_; }
     // Where the last draw() / draw_split() put the event display's car picture (UI units;
@@ -246,10 +265,17 @@ private:
         float step;         // band segment size (0 = no band)
         int needle = 0;     // needle_prev_ slot (the original's meter object)
     };
-    void draw_meter(SDL_Renderer* r, const Meter& m, float value);
+    void draw_meter_face(SDL_Renderer* r, const Meter& m);
+    void draw_meter_needle(SDL_Renderer* r, const Meter& m, float value);
     void draw_meters(SDL_Renderer* r, const HudData& d);
     void draw_panel(SDL_Renderer* r, float x, float y, float w, float h);
     void draw_gear(SDL_Renderer* r, const HudData& d, float gx, float gy, float gw, float gh, float dx, float dy);
+    // The steering and accel / brake monitors on a row (either release's kind), `dx` frame units to the right.
+    void draw_steering_row(SDL_Renderer* r, const HudData& d, const HudRow& row, float dx);
+    void draw_pedals_row(SDL_Renderer* r, const HudData& d, const HudRow& row, float dx);
+    // Gran Turismo Concept's accel / brake boxes and hybrid store monitor in a row's box (frame units, aligned).
+    void draw_pedal_boxes(SDL_Renderer* r, const HudData& d, float x, float y, float w, float h);
+    void draw_capacity(SDL_Renderer* r, const HudData& d, float x, float y, float w, float h);
     void draw_times(SDL_Renderer* r, const HudData& d, int view);
     void draw_map(SDL_Renderer* r, const HudData& d, int view);
     void draw_rank(SDL_Renderer* r, const HudData& d, int view);
@@ -294,5 +320,19 @@ private:
     bool measuring_ = false;
     std::vector<SDL_FRect> measured_;
 };
+
+// A course map (course file slot 33, "GTCM") decoded: its image (RGBA8, row-major) and the transform from the world's (x, z)
+// to its pixels: p = scale * rot(x - ox, z - oz) from the image's centre (Hud::set_course_map draws it so; the Event creator
+// shows it too). False when it is not one.
+struct CourseMapImage {
+    u32 w = 0, h = 0;
+    std::vector<u32> rgba;
+    float ox = 0, oz = 0, scale = 1, rot = 0; // rot in radians
+    // The pixel of world point (x, z), from the image's top left.
+    void to_pixel(float x, float z, float& px, float& py) const;
+    // The world point (x, z) of a pixel.
+    void to_world(float px, float py, float& x, float& z) const;
+};
+bool decode_course_map(ByteSpan gtcm, CourseMapImage& out);
 
 } // namespace gt3r::race

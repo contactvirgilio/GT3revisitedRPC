@@ -12,6 +12,7 @@
 #include "platform/recent_discs.h"
 #include "race/custom_music.h"
 #include "race/interp.h"
+#include "render/detail_budget.h"
 #include "render/dynamic_scale.h"
 #include "render/gamma_pass.h"
 #include "render/gpu_context.h"
@@ -20,6 +21,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -46,13 +48,19 @@ public:
     // On-screen touch controls for this screen (phones/tablets): menu
     // navigation by default; screens that drive a car return Driving.
     virtual TouchLayout touch_layout() const { return TouchLayout::Menu; }
+    // Ours: the menu layout's L1 / R1 / SELECT / START (TouchControls::set_menu_top_row). Pages that
+    // never read them return false.
+    virtual bool touch_top_row() const { return true; }
+    // Ours: the driving layout's ghost and racing line buttons (TouchControls::set_switches): those the run has
+    // something to show or hide for.
+    virtual TouchSwitches touch_switches() const { return {}; }
     // Ours: the controls fade out while nobody touches them (TouchControls::set_fade): a race
     // that is only watched (replays, demonstrations).
     virtual bool touch_fades() const { return false; }
     // Our own frontend screens (setup, hub, settings) lay out to the whole
     // window instead of the letterboxed 640x360 space: Ui::width()/height()
     // vary, Ui::safe() is the area clear of display cutouts and rounded
-    // corners, and Ui::touch() asks for finger-sized targets (see App::layout_ui).
+    // corners, and Ui::touch() asks for finger-sized targets (see App::layout_ui; App::finger_ui).
     virtual bool adaptive_ui() const { return false; }
     // The game's own screens (its menus, races, movies) lay out to the game area of Settings ->
     // Display -> Aspect ratio (App::aspect): Ui::width() is 640 (16:9), 480 (4:3) or the
@@ -102,6 +110,11 @@ public:
     // Desktop window mode, remembered as [video] fullscreen (F11 toggles).
     bool fullscreen() const;
     void set_fullscreen(bool on);
+    // A "Display:" log line: the window, the 3D scale and the [video] settings that change the
+    // picture or its cost (render/video_settings.h), when it differs from the last one written.
+    // At the start, after the fullscreen mode changes, from Settings' Display page and as a race
+    // draws its first frame.
+    void log_display();
 
     // [video] limit_60fps = on: on high-refresh displays draw about 60 frames a second (the game
     // runs at 60 Hz); steadier when the computer is busy. Off (default): every display refresh.
@@ -120,10 +133,21 @@ public:
     // Always 16:9 in VR (the headset's virtual screen).
     platform::Aspect aspect() const;
     void set_aspect(platform::Aspect a);
-    // [video] full_car_detail = on | off (default on, off on phones and tablets): every car with its
-    // full-detail model and textures at any distance; off: GT3's simpler models in the distance
-    // (race::car_lod). Read when a race starts.
-    bool full_car_detail() const;
+    // Ours: an aspect the game area takes for now instead of the setting (Super Sampled PS2's
+    // 4:3 in replays), never saved; nothing: the setting's again.
+    void set_aspect_override(std::optional<platform::Aspect> a) { aspect_override_ = a; }
+    // [video] car_detail = original | high | full (default full, high on phones and tablets; without it the earlier
+    // full_car_detail = on is full, off original): GT3's models by size on screen (race::car_lod); more cars with their
+    // full-detail models and textures while the frame rate holds (render/detail_plan.h); every car's at any distance.
+    // Read when a race starts.
+    render::CarDetail car_detail() const;
+    // [video] texture_compression = on | off (default off): GPU block-compress large (>= 512x512) model textures.
+    bool texture_compression() const;
+    void set_texture_compression(bool on);
+    // [video] generate_mod_lods = on | off (default off): auto-generate LOD 1/2 for single-LOD high-poly .glb mod cars.
+    bool generate_mod_lods() const;
+    // How much detail the race view's picture may have; null in scripted runs, whose pictures must not depend on the time.
+    render::DetailBudget* detail_budget() { return auto_shot_path_.empty() && !windowless_ ? &detail_ : nullptr; }
     // [video] showroom_wheels = on | off (default on, off on phones and tablets): close cars'
     // rims and tyres as the menus draw them (CarModelOptions::showroom_car); off: GT3's race
     // wheels. Read when a race starts.
@@ -147,6 +171,17 @@ public:
     void set_dynamic_resolution(bool on);
     // The dynamic scale now in use, or null when off.
     const render::DynamicScale* dynamic_scale() const { return dyn_on_ ? &dyn_ : nullptr; }
+    // The dynamic resolution keeps its scale while on (photo mode's accumulation: every picture of
+    // its mean the same size).
+    void hold_render_scale(bool on) { hold_scale_ = on; }
+    // Video export: vsync and [video] limit_60fps off while on, so frames are drawn as fast as
+    // they build; off puts back the settings' vsync and frame limit. (Not with a headset or
+    // windowless, whose pacing is their own.)
+    void set_unpaced(bool on);
+    // Super Sampled PS2: the app's frames held to about `hz` (every Nth refresh nearest it; 0: as
+    // the settings say). frame_rate_cap: the rate they are held to (0: none).
+    void set_frame_cap(double hz);
+    double frame_rate_cap() const;
     // Races: the dynamic scale a race reaches is where the next launch starts ([video]
     // dynamic_start), so a phone that holds full resolution starts there and a slow one does
     // not start too high. Only with 3D resolution on Auto (a manual setting starts at its own
@@ -165,6 +200,9 @@ public:
     Disc* disc() { return disc_.get(); }
     Vfs* vfs() { return vfs_.get(); }
     InputManager& input() { return *input_; }
+    // A race calls this on each frame the players drive (not paused, not a replay): with mouse
+    // steering on, the cursor is kept in view and in the window (App::idle_cursor).
+    void note_driving() { driving_ = true; }
     AudioEngine& audio() { return *audio_; }
     IniDocument& config() { return config_; }
     TouchOverlay& touch() { return touch_; }
@@ -172,6 +210,8 @@ public:
     MenuInput& menu() { return menu_; }
     SDL_Renderer* renderer() { return renderer_; }
     SDL_Window* window() { return window_; }
+    // A scripted run without a window (platform/windowless.h, docs/dev/TESTING.md "Scripted runs").
+    bool windowless() const { return windowless_; }
     // The UI as laid out for the frame being drawn (the last one while screens update).
     const Ui& ui() const { return *ui_; }
     // Frames drawn so far (counted after each one).
@@ -184,6 +224,11 @@ public:
     xr::Session* xr() { return xr_.get(); }
     void set_xr_settings(const xr::Settings& s);
 #endif
+    // Phone and tablet sizing: mobile builds, or GT3R_PHONE on the desktop (not in a headset).
+    bool touch_ui() const { return touch_ui_; }
+    // Finger-sized targets in our screens (Ui::touch): a touch screen while player 1 has no controller. With one
+    // connected, the rows and buttons keep the desktop's density (the text keeps the touch screen's size).
+    bool finger_ui() const { return touch_ui_ && input_ && input_->kind(0) == DeviceKind::Keyboard; }
     const std::string& data_dir() const { return data_dir_; }
     std::string mods_dir() const { return data_dir_ + "mods"; }
     // The save folder (game/save_folder.h): [saves] folder, by default the user data folder;
@@ -282,8 +327,10 @@ private:
     std::unique_ptr<Ui> ui_;
     std::unique_ptr<InputManager> input_;
     std::unique_ptr<AudioEngine> audio_;
-    std::unique_ptr<Disc> disc_;
-    std::unique_ptr<Vfs> vfs_;
+    // Shared with what reads them on other threads (menu readers, disc streams, the texture export:
+    // vfs/vfs.h): a disc closed while one is still read lasts until its reader goes.
+    std::shared_ptr<Disc> disc_;
+    std::shared_ptr<Vfs> vfs_;
     IniDocument config_;
     std::string data_dir_;
     std::string config_path_;
@@ -301,8 +348,11 @@ private:
     race::FramePacer pacer_; // with vsync: steps by the display's frame period (App::iterate)
     // Desktop: the mouse cursor hides over the window after a moment without mouse use and
     // comes back with the next move, click or wheel turn (App::idle_cursor).
+    // While a player drives with mouse steering (note_driving, each frame) the cursor stays
+    // in view and can't leave the window (a click outside it would take the game's focus).
     Uint64 mouse_used_ns_ = 0;
     bool cursor_hidden_ = false;
+    bool driving_ = false, mouse_grabbed_ = false;
     void idle_cursor(Uint64 now);
 
     SDL_Mutex* dialog_mutex_ = nullptr;
@@ -312,18 +362,34 @@ private:
 
     bool screenshot_requested_ = false;
     std::string auto_shot_path_; // --shot: capture after a few frames, then exit
+    // Windowless (platform/windowless.h): the window hidden and never presented, the player's
+    // input dropped (on_event_filter), frames paced by --pace.
+    bool windowless_ = false;
+    std::atomic<bool> pushing_scripted_{false}; // a scripted event on its way through SDL_PushEvent
+    static bool SDLCALL on_event_filter(void* app, SDL_Event* e);
+    void wait_for_gpu(); // the frame's GPU work finished without a present
+    void apply_pace(const std::vector<std::string>& args);
+    void pace_frame(); // sleeps until the next frame's time
+    Uint64 pace_ns_ = 0, pace_next_ = 0; // a frame's time with --pace (0: unpaced), the next frame's start
+    Uint64 hitch_prev_end_ = 0; // GT3R_HITCH: the previous frame's end (after the pace's sleep)
     int frame_ = 0;
     // 3D resolution: [video] render_scale (or --render-scale) and the dynamic scale under it.
     float configured_scale_ = 1;
     bool scale_auto_ = true; // [video] render_scale = auto (no --render-scale)
     bool render_scale_arg_ = false;
+    render::DetailBudget detail_;
     render::DynamicScale dyn_;
     bool dyn_on_ = false;
+    bool hold_scale_ = false; // hold_render_scale
+    std::string display_logged_; // log_display's last line
     void reset_dynamic_scale();
     float race_scale_ = 0; // note_race_scale: the dynamic scale in the last race frame (0: none)
     static double dyn_cycle_s();
     // The main loop rate set by App::apply_frame_limit (0: as fast as vsync allows).
     double frame_limit_rate_ = 0;
+    bool unpaced_ = false; // set_unpaced
+    double frame_cap_ = 0; // set_frame_cap
+    std::optional<platform::Aspect> aspect_override_; // set_aspect_override
     void apply_frame_limit();
     // [video] gamma, and its pass while it is not 1 (destroyed before gpu_).
     float gamma_ = 1.0f;
@@ -348,11 +414,14 @@ std::unique_ptr<Screen> make_developer_screen(); // Developer options (tools)
 std::unique_ptr<Screen> make_browser_screen(const std::string& open_path = "");
 std::unique_ptr<Screen> make_jukebox_screen();
 std::unique_ptr<Screen> make_mods_screen();
-// Settings; `tab` picks the first page shown (SettingsTab order: 0 Display .. 6 Disc & saves).
-// `to_game`: opened from the game's menus, which it returns to ("Back to game").
-std::unique_ptr<Screen> make_settings_screen(int tab = 0, bool to_game = false);
-constexpr int kSettingsTabControls = 2;
-constexpr int kSettingsTabDisc = 6;
+std::unique_ptr<Screen> make_new_livery_screen(); // a livery template for a car, into a mod (app/screen_new_livery.cpp)
+// Settings; `tab` picks the first page shown (SettingsTab order: 0 General .. 7 Disc & saves).
+// `to_game`: opened from the game's menus, which it returns to ("Back to game"). `focus`: a row to open on
+// (kSettingsFocusExpert: General's Expert mode switch, with its game's rules under it).
+std::unique_ptr<Screen> make_settings_screen(int tab = 0, bool to_game = false, int focus = 0);
+constexpr int kSettingsFocusExpert = 1;
+constexpr int kSettingsTabControls = 3;
+constexpr int kSettingsTabDisc = 7;
 // Settings -> Touch -> Customize layout: move, resize and hide the on-screen controls. `to_game`:
 // Settings was opened from the game's menus (make_settings_screen's to_game); Triangle then closes
 // this and Settings at once, back to the game (the screen pops itself, then calls it).

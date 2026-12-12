@@ -5,6 +5,8 @@
 #include "app/app.h"
 #include "app/gles_probe.h"
 #include "app/launch_help.h"
+#include "base/log_file.h"
+#include "net/join_link.h"
 
 #include <SDL3/SDL_main.h>
 
@@ -27,6 +29,9 @@ SDL_AppResult SDL_AppInit(void** state, int argc, char** argv) {
     }
     if (std::optional<bool> opens = gt3r::run_gles_probe(argc, argv)) // a copy trying OpenGL ES: no window
         return *opens ? SDL_APP_SUCCESS : SDL_APP_FAILURE;
+    // A join link (net/join_link.h) when a copy is already running: that copy opens it, and this one ends here.
+    for (int i = 1; i < argc; ++i)
+        if (gt3r::net::is_join_link(argv[i]) && gt3r::net::hand_over_join_link(argv[i])) return SDL_APP_SUCCESS;
     auto* app = new App();
     *state = app;
     return app->init(argc, argv) ? SDL_APP_CONTINUE : SDL_APP_FAILURE;
@@ -41,4 +46,5 @@ void SDL_AppQuit(void* state, SDL_AppResult) {
         app->shutdown();
         delete app;
     }
+    gt3r::log_file::close();
 }

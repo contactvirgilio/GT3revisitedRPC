@@ -22,7 +22,7 @@ Builds with `GT3R_XR` (the Quest APK, `-Pquest`; the Windows package
 | PC VR (Quest Link, SteamVR) | ✅ played by hand on a Quest 3 over Quest Link (USB). Under SteamVR's null headset on an RTX 3080, with Meta's as the system's runtime: stereo races (~120 fps at 1852x2056 per eye), auto takes the running SteamVR, `runtime = steamvr` starts it, and SteamVR makes a `frame_controller` binding from ours. The window, its mouse and Recenter view also under Monado on Linux |
 | Wheel and force feedback in VR | ⚠️ unverified on a real wheel: they use the desktop's input, and SDL opens force feedback for use without window focus. On the Quest, players report a G29 in PS3 mode steers with no force feedback; force feedback there comes only from SDL's Logitech USB driver (G29 in PS3 mode, G27, G25, Driving Force GT; [INPUT](../INPUT.md#force-feedback-ffb)) |
 | Index, Vive, Windows Mixed Reality and Steam Frame controllers | ⚠️ unverified: bindings suggested from the OpenXR specification (the Steam Frame's from Valve's) |
-| Car body in the in-car view (`[vr] car_body`) | ❌ off by default: GT3's car models have inward-facing cabin panels, which wall the eye in black |
+| Car body in the in-car view (`[vr] car_body`) | ⚠️ off by default: GT3's car models have inward-facing cabin panels, which wall the eye in black. `car_windows = clear` (the default) leaves out the glass and the black panels GT3 sets behind it (issue 320: the ~90 % dark glass hid the road); the roof and other cabin panels stay |
 
 ## Building
 
@@ -66,8 +66,9 @@ headers), which goes next to `gt3r.exe` with `LICENSE-OpenXR.txt`. It stays a
 package of its own while VR takes SDL's development branch: wheels and every other
 Windows player keep the tested SDL 3.4. The AMD fullscreen fix goes with it
 (`cmake/patches/sdl-main-vulkan-amd-fullscreen.patch`), because the window has a
-swapchain here too. When SDL 3.6 is released and the main package moves to it, the
-two packages can become one; `[vr] enabled` would then have to default to off, since
+swapchain here too, and so does the wheel effects' length (`sdl-haptic-infinite.patch`)
+and USB controllers' recovery (`sdl-hidapi-reopen.patch`), the same files for both
+SDLs. When SDL 3.6 is released and the main package moves to it, the two packages can become one; `[vr] enabled` would then have to default to off, since
 opening OpenXR starts SteamVR on any computer that has it. The package's own
 **Download update** asks for `gt3r-windows-x64-vr.zip`.
 
@@ -111,7 +112,7 @@ render pass have neither cost.
 
 **Eyes.** `RaceScreen::render_vr_eyes` (`screen_race_vr.cpp`) places the seated
 space in the world (`vr_base`): at the car's camera point 0 with the car's
-attitude (in-car; `[vr] level_horizon` keeps only its heading), or at the chase
+attitude (in-car; `[vr] body_roll` is the share of its roll kept, `level_horizon` keeps only its heading), or at the chase
 camera, level, along its lagged heading. One of the player's own cameras (Settings >
 Cameras) places it at the camera's eye, facing the camera's heading
 (`CameraRig::custom_seat`): the camera's yaw turns the seat, its pitch and tilt are left
@@ -278,7 +279,9 @@ the rates the headset offers (`XR_FB_display_refresh_rate`, 90 Hz default).
 | `runtime` | `auto` | desktops: `steamvr` or `meta` (Settings > VR > Headset software, when the PC has them); `auto`: the system's OpenXR runtime, then SteamVR while it runs. Restart |
 | `stereo` | `on` | races in 3D; `off`: on the virtual screen |
 | `level_horizon` | `off` | in-car view (and a custom camera on the car) follows the car's heading only |
+| `body_roll` | `100` | in-car views: the share (0..100) of the car's roll the view rolls with, its pitch kept; custom cameras have their own (Settings > VR > Body roll) |
 | `car_body` | `off` | the own car's body around the in-car view, and a custom camera on the car that hides it (see Status) |
+| `car_windows` | `clear` | that body, and an in-car custom camera's, without its windows (scene::kGlass, `mark_car_glass`: the glass, its reflection and depth passes and the dark panels just behind it); `tinted`: as GT3 draws them |
 | `steering` | `stick` | `wheel`: grips grab a steering wheel |
 | `wheel_degrees` | `180` | wheel rotation lock to lock |
 | `screen_width`, `screen_distance` | `2.6`, `2.4` | metres |

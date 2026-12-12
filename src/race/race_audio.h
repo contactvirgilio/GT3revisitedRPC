@@ -15,6 +15,7 @@
 #include "audio/bgm.h"
 #include "audio/engine_sound.h"
 #include "base/bytes.h"
+#include "base/frame_clock.h"
 #include "race/custom_music.h"
 #include "race/music_markers.h"
 #include "race/race_playlist.h"
@@ -173,6 +174,11 @@ public:
     // The race song that started, once, as text ("disc:<id>" / "yours:<id>", hex); the caller
     // saves it for the next run.
     std::optional<std::string> take_song_change();
+    // Ours (the video export): the race song now_playing() shows, as set_first_song's text; and
+    // the next run starting with it from its start, once, without [music] next_race = same's
+    // lasting rule (call after stop(); a song that can't play is passed over).
+    std::optional<std::string> current_song() const;
+    void play_first(std::string_view text);
 
     // A race song as the pause screen shows it.
     struct SongInfo {
@@ -242,7 +248,7 @@ private:
     bool song_changed_ = false;   // a race song started (take_song_change)
     sound::MadsMarkers fallback_; // the markers of a race song without its own (follow_piece)
     Cues last_;
-    std::mt19937 rng_{std::random_device{}()};
+    std::mt19937 rng_{frame_clock::random_seed()}; // (--shot: the same songs on every run)
 };
 
 // Engine notes of the other cars, placed like GT3 does: volume
@@ -257,9 +263,10 @@ public:
     struct Car {
         u16 sound_id = 0;
         u8 variant = 0;
+        std::string sound_dir; // an exported mod car's own banks
         float cd = 0.35f; // drag coefficient for the wind unit
     };
-    void load(Vfs& vfs, const std::vector<Car>& cars);
+    void load(Vfs& vfs, const std::vector<Car>& cars, EngineBanks* banks = nullptr); // (banks: EngineSound::load)
     // `listener`/`listener_velocity`: the camera's position and velocity (CameraRig::eye_velocity).
     // `right`/`forward`: the listener's (camera's) unit axes, for GT3's stereo pan. `kind`: the
     // camera's sound kind; `target`: the car the camera follows (-1 none), heard with the target's

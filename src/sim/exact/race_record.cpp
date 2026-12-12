@@ -5,6 +5,7 @@
 #include "sim/exact/car_fields.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 
 namespace gt3r::sim::exact {
@@ -155,11 +156,15 @@ StartEntry get_entry(Reader& r, u32 version) {
 }
 
 // A car's frames: per frame a mask of the fields that changed from the frame before (bit 0 flags, 1 kind, 2 shift, 3 steer,
-// 4 throttle, 5 brake, 6 back, 7 third) and those fields; a run of unchanged frames as mask 0 and its length.
+// 4 throttle, 5 brake, 6 back, 7 third) and those fields; a run of unchanged frames as mask 0 and its length. A frame whose
+// flags have kPadClutch (version 9) ends with its clutch pedal byte; one that changes only that writes its flags.
 bool same(const PadFrame& a, const PadFrame& b) {
     return a.flags == b.flags && a.kind == b.kind && a.shift == b.shift && a.steer == b.steer && a.throttle == b.throttle &&
-           a.brake == b.brake && a.back == b.back && a.third == b.third;
+           a.brake == b.brake && a.back == b.back && a.third == b.third && a.clutch == b.clutch;
 }
+
+// A frame with a clutch pedal (version 9): its pedal byte follows its other fields.
+bool clutch_frame(const PadFrame& f) { return (f.flags & kPadClutch) != 0; }
 
 Bytes encode_pads(const std::vector<PadFrame>& pads, u32 frames) {
     Writer w;
@@ -177,7 +182,8 @@ Bytes encode_pads(const std::vector<PadFrame>& pads, u32 frames) {
         flush();
         const u8 mask = u8((f.flags != prev.flags ? 1 : 0) | (f.kind != prev.kind ? 2 : 0) | (f.shift != prev.shift ? 4 : 0) |
                            (f.steer != prev.steer ? 8 : 0) | (f.throttle != prev.throttle ? 16 : 0) |
-                           (f.brake != prev.brake ? 32 : 0) | (f.back != prev.back ? 64 : 0) | (f.third != prev.third ? 128 : 0));
+                           (f.brake != prev.brake ? 32 : 0) | (f.back != prev.back ? 64 : 0) | (f.third != prev.third ? 128 : 0) |
+                           (f.clutch != prev.clutch ? 1 : 0)); // (only the clutch changed: the flags, which have kPadClutch)
         w.put<u8>(mask);
         if (mask & 1) w.put<u8>(f.flags);
         if (mask & 2) w.put<u8>(f.kind);
@@ -187,6 +193,7 @@ Bytes encode_pads(const std::vector<PadFrame>& pads, u32 frames) {
         if (mask & 32) w.put<u16>(f.brake);
         if (mask & 64) w.put<u16>(f.back);
         if (mask & 128) w.put<u16>(f.third);
+        if (clutch_frame(f)) w.put<u8>(f.clutch);
         prev = f;
     }
     flush();
@@ -214,6 +221,7 @@ std::vector<PadFrame> decode_pads(ByteSpan b, u32 frames) {
         if (mask & 32) f.brake = r.get<u16>();
         if (mask & 64) f.back = r.get<u16>();
         if (mask & 128) f.third = r.get<u16>();
+        f.clutch = clutch_frame(f) ? r.get<u8>() : 0;
         out.push_back(f);
     }
     if (!r.at_end()) throw FormatError("race record: frames past the end");
@@ -227,33 +235,62 @@ std::vector<PadFrame> get_frames(Reader& r) {
     return decode_pads(r.bytes(len), n);
 }
 
-// A snapshot: its words, the car's record image and the collision body's points.
+// Whether a car holds any of the later builds' own words (Car::later).
+bool has_later(const Car& c) {
+    if (c.later.ratio.bits != 0) return true;
+    for (u8 b : c.later.special)
+        if (b != 0) return true;
+    return false;
+}
+
+// A snapshot: its words, the car's record image, the collision body's points and (version 6) the car's electric drive.
 void put_snapshot(Writer& w, const Snapshot& s) {
     w.put<u8>(s.sub), w.put<u8>(s.phase), w.put<u32>(s.frame), w.put<u32>(s.frames), w.put<u32>(s.frac.bits), w.put<u32>(s.time);
     std::vector<u8> image(kCarSize, 0);
     store_image(s.car, image.data());
     w.bytes(ByteSpan(image.data(), image.size()));
-    w.put<u8>(s.has_body ? 1 : 0);
-    if (!s.has_body) return;
-    for (const collide::exact::Point& p : s.body) {
-        for (F v : {p.lx, p.ly, p.ux, p.uy, p.sx, p.sy, p.ex, p.ey}) w.put<u32>(v.bits);
-        w.put<u32>(p.flags), w.put<u8>(p.hit ? 1 : 0), w.put<u32>(p.t.bits), w.put<s32>(p.wall);
-        w.put<u32>(p.tx.bits), w.put<u32>(p.ty.bits), w.put<s32>(p.other), w.put<s32>(p.edge);
+    // (bit 1: the later builds' own words of the record follow, kept only when they hold something: never on GT3's discs,
+    // whose records stay as they were)
+    const bool later = has_later(s.car);
+    w.put<u8>(u8((s.has_body ? 1 : 0) | (later ? 2 : 0)));
+    if (later) {
+        w.put<u32>(s.car.later.ratio.bits);
+        w.bytes(ByteSpan(s.car.later.special.data(), s.car.later.special.size()));
     }
+    if (s.has_body)
+        for (const collide::exact::Point& p : s.body) {
+            for (F v : {p.lx, p.ly, p.ux, p.uy, p.sx, p.sy, p.ex, p.ey}) w.put<u32>(v.bits);
+            w.put<u32>(p.flags), w.put<u8>(p.hit ? 1 : 0), w.put<u32>(p.t.bits), w.put<s32>(p.wall);
+            w.put<u32>(p.tx.bits), w.put<u32>(p.ty.bits), w.put<s32>(p.other), w.put<s32>(p.edge);
+        }
+    w.put<u8>(u8((s.car.ev.on ? 1 : 0) | (s.car.ev.waiting ? 2 : 0)));
+    if (s.car.ev.on) w.put<u32>(s.car.ev.regen_torque.bits), w.put<u32>(s.car.ev.regen_power.bits);
 }
 
-Snapshot get_snapshot(Reader& r, const Behaviour& how) {
+// (Before version 6 no snapshot had the electric drive: no game that wrote one had it.)
+Snapshot get_snapshot(Reader& r, const Behaviour& how, u32 version) {
     Snapshot s;
     s.sub = r.get<u8>(), s.phase = r.get<u8>(), s.frame = r.get<u32>(), s.frames = r.get<u32>();
     s.frac = F::raw(r.get<u32>()), s.time = r.get<u32>();
     s.car.behaviour = how;
     load_image(s.car, r.bytes(kCarSize).data());
-    s.has_body = r.get<u8>() != 0;
-    if (!s.has_body) return s;
-    for (collide::exact::Point& p : s.body) {
-        for (F* v : {&p.lx, &p.ly, &p.ux, &p.uy, &p.sx, &p.sy, &p.ex, &p.ey}) *v = F::raw(r.get<u32>());
-        p.flags = r.get<u32>(), p.hit = r.get<u8>() != 0, p.t = F::raw(r.get<u32>()), p.wall = r.get<s32>();
-        p.tx = F::raw(r.get<u32>()), p.ty = F::raw(r.get<u32>()), p.other = r.get<s32>(), p.edge = r.get<s32>();
+    const u8 flags = r.get<u8>();
+    if (flags > 3) throw FormatError("race record: bad snapshot flags");
+    if (flags & 2) {
+        s.car.later.ratio = F::raw(r.get<u32>());
+        const ByteSpan b = r.bytes(s.car.later.special.size());
+        std::copy(b.begin(), b.end(), s.car.later.special.begin());
+    }
+    s.has_body = (flags & 1) != 0;
+    if (s.has_body)
+        for (collide::exact::Point& p : s.body) {
+            for (F* v : {&p.lx, &p.ly, &p.ux, &p.uy, &p.sx, &p.sy, &p.ex, &p.ey}) *v = F::raw(r.get<u32>());
+            p.flags = r.get<u32>(), p.hit = r.get<u8>() != 0, p.t = F::raw(r.get<u32>()), p.wall = r.get<s32>();
+            p.tx = F::raw(r.get<u32>()), p.ty = F::raw(r.get<u32>()), p.other = r.get<s32>(), p.edge = r.get<s32>();
+        }
+    if (const u8 ev = version >= 6 ? r.get<u8>() : 0; ev & 1) {
+        s.car.ev.on = true, s.car.ev.waiting = (ev & 2) != 0 ? 1 : 0;
+        s.car.ev.regen_torque = F::raw(r.get<u32>()), s.car.ev.regen_power = F::raw(r.get<u32>());
     }
     return s;
 }
@@ -298,11 +335,11 @@ void put_recorders(Writer& w, const SoloRecorders& s) {
     put_pool(w, s.pool1);
 }
 
-std::shared_ptr<const SoloRecorders> get_recorders(Reader& r, const Behaviour& how) {
+std::shared_ptr<const SoloRecorders> get_recorders(Reader& r, const Behaviour& how, u32 version) {
     const u8 f = r.get<u8>();
-    auto s = std::make_shared<SoloRecorders>((f & 1) != 0);
+    auto s = std::make_shared<SoloRecorders>((f & 1) != 0, later_store(how)); // (the stores as the record's program lays them out)
     s->ghost_option = (f & 2) != 0, s->ghost_empty = (f & 4) != 0;
-    for (Snapshot& h : s->snapshot) h = get_snapshot(r, how);
+    for (Snapshot& h : s->snapshot) h = get_snapshot(r, how, version);
     get_pool(r, s->pool1);
     s->start();
     return s;
@@ -310,14 +347,15 @@ std::shared_ptr<const SoloRecorders> get_recorders(Reader& r, const Behaviour& h
 
 // Version 2's free run recorders (their frames as lists): recorded on the stores as the program records them.
 std::shared_ptr<const SoloRecorders> get_free_run_v2(Reader& r, const Behaviour& how) {
-    auto s = std::make_shared<SoloRecorders>(true);
-    s->snapshot[1] = get_snapshot(r, how), s->snapshot[2] = get_snapshot(r, how), s->snapshot[0] = get_snapshot(r, how);
+    const bool later = later_store(how);
+    auto s = std::make_shared<SoloRecorders>(true, later);
+    for (size_t k : {1u, 2u, 0u}) s->snapshot[k] = get_snapshot(r, how, 2);
     s->ghost_empty = r.get<u8>() == 0;
     r.get<u32>(), r.get<u32>(); // (the lap's frames, the playback's place)
     for (u32 store : {1u, 2u, 0u}) {
         const std::vector<PadFrame> frames = get_frames(r);
         ControlRecorder rec;
-        rec.bind(store * kRecordStore + kStoreSnapshot, kStoreBlock), rec.rewind();
+        rec.bind(store * kRecordStore + store_snapshot(later), store_block(later)), rec.rewind();
         for (const PadFrame& p : frames) rec.write(s->pool1, raw_pad(p));
         rec.close(s->pool1);
     }
@@ -379,6 +417,8 @@ RaceSetup RaceRecord::setup(const ProgramData& d, const data::CarDatabase& db, s
     s.entries = entries;
     s.effects = effects;
     s.info = info, s.conductor = conductor, s.course_addr = course_addr, s.road_addr = road_addr;
+    s.made_grid = made_grid;
+    s.section = section, s.section_start = section_start, s.section_finish = section_finish;
     s.recorders = recorders, s.ghost_car = ghost_car, s.external_ghost = external_ghost;
     s.sparks = sparks;
     return s;
@@ -404,6 +444,8 @@ RaceRecord RaceRecord::of(const RaceSetup& s, std::string course_label) {
     r.rules = s.rules ? *s.rules : race_config(s.event);
     r.effects = s.effects;
     r.info = s.info, r.conductor = s.conductor, r.course_addr = s.course_addr, r.road_addr = s.road_addr;
+    r.made_grid = s.made_grid;
+    r.section = s.section, r.section_start = s.section_start, r.section_finish = s.section_finish;
     r.entries = s.entries;
     r.pads.assign(s.entries.size(), {});
     r.recorders = s.recorders, r.ghost_car = s.ghost_car, r.external_ghost = s.external_ghost;
@@ -498,6 +540,7 @@ Bytes RaceRecord::serialize() const {
         for (const PadFrame& f : n.pads) {
             w.put<u8>(f.flags), w.put<u8>(f.kind), w.put<s8>(f.shift), w.put<s16>(f.steer);
             w.put<u16>(f.throttle), w.put<u16>(f.brake), w.put<u16>(f.back), w.put<u16>(f.third);
+            if (clutch_frame(f)) w.put<u8>(f.clutch);
         }
     }
     w.put<u8>(recorders ? 1 : 0);
@@ -511,6 +554,9 @@ Bytes RaceRecord::serialize() const {
         w.var(u32(e.size()));
         for (const SparkPoint& p : e) w.put<u32>(p.x.bits), w.put<u32>(p.y.bits), w.put<u32>(p.z.bits);
     }
+    w.put<u8>(u8(made_grid));
+    w.put<u8>(section ? 1 : 0);
+    if (section) w.put<u32>(std::bit_cast<u32>(section_start)), w.put<u32>(std::bit_cast<u32>(section_finish));
     w.put<u64>(final_hash);
     return std::move(w.out);
 }
@@ -529,7 +575,7 @@ RaceRecord RaceRecord::parse(ByteSpan data) {
     r.course = rd.str();
     r.course_category = rd.get<u8>();
     const u8 kind = rd.get<u8>();
-    if (kind > u8(Conductor::FreePractice)) throw FormatError("race record: unknown race mode");
+    if (kind > u8(Conductor::Training)) throw FormatError("race record: unknown race mode");
     r.kind = Conductor(kind);
     r.config = rd.get<u8>();
     r.laps = rd.get<s32>();
@@ -549,10 +595,10 @@ RaceRecord RaceRecord::parse(ByteSpan data) {
     r.info = rd.get<u32>(), r.conductor = rd.get<u32>(), r.course_addr = rd.get<u32>();
     if (version >= 2) r.road_addr = rd.get<u32>();
     const u8 n = rd.get<u8>();
-    if (n == 0 || n > 8) throw FormatError("race record: bad car count");
+    if (n == 0 || n > kMaxCars) throw FormatError("race record: bad car count");
     for (u8 i = 0; i < n; ++i) {
         r.entries.push_back(get_entry(rd, version));
-        if (u32(r.entries.back().grid_slot) >= 8) throw FormatError("race record: bad grid slot");
+        if (u32(r.entries.back().grid_slot) >= kMaxCars) throw FormatError("race record: bad grid slot");
     }
     r.frames = rd.get<u32>();
     if (r.frames > 60u * 60 * 60 * 24) throw FormatError("race record: bad frame count");
@@ -587,12 +633,13 @@ RaceRecord RaceRecord::parse(ByteSpan data) {
             PadFrame f;
             f.flags = rd.get<u8>(), f.kind = rd.get<u8>(), f.shift = rd.get<s8>(), f.steer = rd.get<s16>();
             f.throttle = rd.get<u16>(), f.brake = rd.get<u16>(), f.back = rd.get<u16>(), f.third = rd.get<u16>();
+            if (clutch_frame(f)) f.clutch = rd.get<u8>();
             n.pads.push_back(f);
         }
         r.nested.push_back(std::move(n));
     }
     if (version >= 3) {
-        if (rd.get<u8>() != 0) r.recorders = get_recorders(rd, r.behaviour);
+        if (rd.get<u8>() != 0) r.recorders = get_recorders(rd, r.behaviour, version);
         r.ghost_car = rd.get<s8>();
         r.external_ghost = rd.get<u8>() != 0;
         const u32 len = rd.var();
@@ -612,7 +659,7 @@ RaceRecord RaceRecord::parse(ByteSpan data) {
     }
     if (version >= 4) {
         const u32 ne = rd.var();
-        if (ne > 8) throw FormatError("race record: bad spark point lists");
+        if (ne > kMaxCars) throw FormatError("race record: bad spark point lists");
         for (u32 i = 0; i < ne; ++i) {
             const u32 np = rd.var();
             if (np > 64) throw FormatError("race record: bad spark points");
@@ -624,6 +671,17 @@ RaceRecord RaceRecord::parse(ByteSpan data) {
             }
             r.sparks.push_back(std::move(e));
         }
+    }
+    if (version >= 7) {
+        const u8 made = rd.get<u8>();
+        if (made > u8(version >= 8 ? MadeGrid::On : MadeGrid::V080)) throw FormatError("race record: unknown made grid");
+        r.made_grid = MadeGrid(made);
+    }
+    if (version >= 10 && rd.get<u8>() != 0) {
+        r.section = true;
+        r.section_start = std::bit_cast<float>(rd.get<u32>()), r.section_finish = std::bit_cast<float>(rd.get<u32>());
+        if (!(r.section_start >= 0 && r.section_start <= 1 && r.section_finish >= 0 && r.section_finish <= 1))
+            throw FormatError("race record: bad section");
     }
     r.final_hash = rd.get<u64>();
     if (!rd.at_end()) throw FormatError("race record: bytes past the end");
@@ -642,8 +700,11 @@ u64 race_hash(const ExactRace& race) {
         std::fill(image.begin(), image.end(), u8(0));
         store_image(c, image.data());
         mix(image.data(), image.size());
+        if (has_later(c)) word(c.later.ratio.bits), mix(c.later.special.data(), c.later.special.size()); // (never on GT3's discs)
     }
-    for (s32 k : race.order()) word(u32(k));
+    // (GT3's 8 places of the order; a bigger field's every car: a race of 8 cars or fewer hashes as before)
+    const size_t places = std::max(kGt3Cars, race.cars().size());
+    for (size_t k = 0; k < places && k < race.order().size(); ++k) word(u32(race.order()[k]));
     const RaceFlow& f = race.flow();
     word(f.clock), word(f.end_count), word(u32(f.result)), word(f.result_time), word(f.record);
     word(race.random().r);

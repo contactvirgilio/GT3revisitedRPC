@@ -4,18 +4,31 @@
 //   course-obj    <vol-path> <outdir> [opts]       OBJ + MTL + PNG textures (+ road / lines; glb: binary glTF too)
 //   course-shot   <vol-path> <out.png> [opts]      software-rendered preview
 //   course-survey [prefix]                         decode every course file, report coverage
+//   course-import <course.glb> <out> [textures=D]  a course .glb (course-obj glb) back to a course file, warning of
+//                                                  what passes the PS2's limits; pictures bigger than their textures
+//                                                  to D (default: textures/ beside <out>)
 //
 // Options: top | persp (shot view), road, lines, sky, scenery2, reflections, noscenery, courseline, size=N, glb.
 
 #include "tool.h"
 
+#include "formats/course/course_limits.h"
+#include "formats/course/course_glb.h"
+#include "formats/course/course_native.h"
+#include "formats/model/gltf.h"
+#include "formats/model/gtm1_writer.h"
+#include "formats/texture_pack.h"
 #include "formats/course/course_model.h"
 #include "formats/model/gltf_export.h"
 #include "formats/png_writer.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>
@@ -115,10 +128,10 @@ int cmd_course_obj(Disc& disc, const Args& a) {
     bool ok = save(dir + "/" + name + ".obj", ByteSpan(reinterpret_cast<const u8*>(obj.data()), obj.size())) &&
               save(dir + "/" + name + ".mtl", ByteSpan(reinterpret_cast<const u8*>(mtl.data()), mtl.size()));
     if (ok && has_opt(a, 2, "glb")) {
-        GlbExportOptions o;
-        o.lod = -1;
-        o.reflections = has_opt(a, 2, "reflections");
-        ok = save(dir + "/" + name + ".glb", export_glb(m, o));
+        // The whole course, a layer per model, every pass kept; the road reflection's settings beside it.
+        std::string ini;
+        ok = save(dir + "/" + name + ".glb", export_course_glb(data, name, &ini));
+        if (ok && !ini.empty()) ok = save(dir + "/" + name + ".ini", ByteSpan(reinterpret_cast<const u8*>(ini.data()), ini.size()));
     }
     std::printf("%zu meshes, %zu textures -> %s\n", m.meshes.size(), m.textures.size(), dir.c_str());
     return ok ? 0 : 1;
@@ -272,13 +285,32 @@ int cmd_course_shot(Disc& disc, const Args& a) {
 
 int cmd_course_survey(Disc& disc, const Args& a) {
     std::string prefix = a.empty() ? "courses/" : a[0];
-    size_t files = 0, ok = 0, model_ok = 0;
+    size_t files = 0, ok = 0, model_ok = 0, not_courses = 0;
     std::map<std::string, size_t> errors;
     for (const auto& e : disc.volume().entries()) {
         if (e.path.compare(0, prefix.size(), prefix) != 0 || e.path.find("/.") != std::string::npos) continue;
         if (e.path.find('/', prefix.size()) == std::string::npos && prefix == "courses/") continue;
-        ++files;
         Bytes data = disc.volume().read(e);
+        if (!CourseFile::looks_like_course(data)) {
+            // A course's slot table without a scenery model: leftover data sections, not a course.
+            std::string slots;
+            try {
+                const CourseFile file = CourseFile::parse(data);
+                for (const CourseSection& sec : file.sections())
+                    slots += " " + std::to_string(sec.slot) + (sec.tag.empty() ? "" : ":" + sec.tag);
+                if (ByteSpan ai = file.section(data, kSlotAiLines); !ai.empty()) {
+                    size_t lines = 0;
+                    for (const AiLine& l : AiLines::parse(ai).lines) lines += !l.points.empty();
+                    slots += "; " + std::to_string(lines) + " AI lines";
+                }
+            } catch (const std::exception& ex) {
+                slots += std::string(" (") + ex.what() + ")";
+            }
+            std::printf("%-32s not a course: slots%s\n", e.path.c_str(), slots.c_str());
+            ++not_courses;
+            continue;
+        }
+        ++files;
         try {
             Course c = load_course(data);
             size_t lines = 0;
@@ -291,11 +323,23 @@ int cmd_course_survey(Disc& disc, const Args& a) {
             size_t tris = 0, verts = 0;
             for (const scene::Mesh& mesh : m.meshes) tris += mesh.indices.size() / 3, verts += mesh.vertices.size();
             ++model_ok;
+            // The road triangles per flag bit (bit 5: Gran Turismo Concept's leaves under the wheels).
+            std::array<size_t, 8> bits{};
+            for (const RoadSegment& s : c.road.segments)
+                for (const RoadTriangle& t : s.triangles)
+                    for (size_t b = 0; b < 8; ++b) bits[b] += (t.flags >> b) & 1;
+            std::string flags;
+            for (size_t b = 0; b < 8; ++b)
+                if (bits[b] != 0) {
+                    char buf[32];
+                    std::snprintf(buf, sizeof buf, " 0x%02X:%zu", 1u << b, bits[b]);
+                    flags += buf;
+                }
             std::printf("%-32s len %7.1f seg %4zu rtri %6zu walls %zu cps %4zu grid %zu ai %zu | meshes %4zu verts %7zu "
-                        "tris %7zu\n",
+                        "tris %7zu | flags%s\n",
                         e.path.c_str(), c.road.length, c.road.segments.size(), c.road.triangle_count(),
                         c.road.walls.size(), c.road.checkpoints.size(), c.road.grid.size(), lines, m.meshes.size(),
-                        verts, tris);
+                        verts, tris, flags.empty() ? " none" : flags.c_str());
         } catch (const std::exception& ex) {
             errors[ex.what()]++;
             std::printf("%-32s ERROR %s\n", e.path.c_str(), ex.what());
@@ -303,6 +347,60 @@ int cmd_course_survey(Disc& disc, const Args& a) {
     }
     std::printf("\n%zu files: %zu course data ok, %zu models ok\n", files, ok, model_ok);
     for (auto& [k, n] : errors) std::printf("  %zu x %s\n", n, k.c_str());
+    if (not_courses) std::printf("%zu not courses\n", not_courses);
+    return 0;
+}
+
+int cmd_course_import(Disc& disc, const Args& a) {
+    std::ifstream in(a[0], std::ios::binary);
+    if (!in) {
+        std::fprintf(stderr, "cannot read %s\n", a[0].c_str());
+        return 1;
+    }
+    const Bytes glb((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string textures = (std::filesystem::path(a[1]).parent_path() / "textures").string();
+    for (size_t i = 2; i < a.size(); ++i)
+        if (a[i].rfind("textures=", 0) == 0) textures = a[i].substr(9);
+    try {
+        // The sections carried as they are, then each layer made again from its meshes and native data.
+        std::array<Bytes, kSlotCount> sections;
+        for (auto& [name, data] : glb_blobs(glb)) {
+            if (name.rfind("slot ", 0) != 0) continue;
+            const int slot = std::atoi(name.c_str() + 5);
+            if (slot >= 0 && slot < int(kSlotCount)) sections[size_t(slot)] = std::move(data);
+        }
+        const std::vector<std::string> present = glb_layers(glb);
+        std::vector<scene::Model> models(std::size(kCourseLayers));
+        std::array<const scene::Model*, kSlotCount> sources{};
+        for (size_t i = 0; i < std::size(kCourseLayers); ++i) {
+            const CourseLayer& l = kCourseLayers[i];
+            if (std::find(present.begin(), present.end(), l.name) == present.end()) continue;
+            GlbNative native;
+            gtm1::MovingParts moving;
+            models[i] = load_glb_model(glb, l.name, texture_pack::Pack::kMaxSide, nullptr, &moving, nullptr, &native);
+            sections[size_t(l.slot)] = gtm1::write_gtm1(native_source(models[i], native.recipes, native.layer, &moving));
+            sources[size_t(l.slot)] = &models[i];
+        }
+        // Measured against the disc's own courses.
+        Ps2Limits limits;
+        for (const Volume::Entry& e : disc.volume().entries()) {
+            if (e.path.rfind("courses/", 0) != 0) continue;
+            const Bytes data = disc.volume().read(e);
+            if (CourseFile::looks_like_course(data)) limits.add(data);
+        }
+        const Ps2Report report = check_ps2_limits(sections, limits, sources);
+        for (const std::string& w : report.warnings)
+            std::fprintf(stderr, "warning: %s (more than a PS2 may load; written as it is)\n", w.c_str());
+        const Bytes course = write_course_file(sections);
+        if (!save(a[1], course)) return 1;
+        if (!report.pictures.empty()) std::filesystem::create_directories(textures);
+        for (const Picture& p : report.pictures)
+            if (!save(textures + "/" + texture_pack::key_name(p.key) + ".png", encode_png(p.width, p.height, p.rgba))) return 1;
+        std::printf("%s: %zu bytes, %zu pictures in %s\n", a[1].c_str(), course.size(), report.pictures.size(), textures.c_str());
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s: %s\n", a[0].c_str(), e.what());
+        return 1;
+    }
     return 0;
 }
 
@@ -311,9 +409,12 @@ int cmd_course_survey(Disc& disc, const Args& a) {
 GT3TOOL_COMMAND(course_info, "course-info", "<vol-path>", "course sections, road and AI line stats", 1,
                 cmd_course_info);
 GT3TOOL_COMMAND(course_obj, "course-obj", "<vol-path> <outdir> [road] [lines] [sky] [scenery2] [glb]",
-                "export a course as OBJ+MTL+PNG (glb: and binary glTF)", 2, cmd_course_obj);
+                "export a course as OBJ+MTL+PNG (glb: and the whole course as binary glTF, its road reflection's settings as INI)", 2, cmd_course_obj);
 GT3TOOL_COMMAND(course_shot, "course-shot", "<vol-path> <out.png> [top|persp] [road] [lines] [size=N]",
                 "software-render a course preview", 2, cmd_course_shot);
+GT3TOOL_COMMAND(course_import, "course-import", "<course.glb> <out> [textures=<dir>]",
+                "a course .glb (course-obj glb) back to a course file, its larger pictures to textures/", 2,
+                cmd_course_import);
 GT3TOOL_COMMAND(course_survey, "course-survey", "[prefix] [textures]", "decode every course file", 0,
                 cmd_course_survey);
 

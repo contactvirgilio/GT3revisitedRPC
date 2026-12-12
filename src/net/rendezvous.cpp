@@ -30,6 +30,27 @@ void rv_pad(Writer& w, size_t size) {
     if (w.data.size() < size) w.data.resize(size, 0);
 }
 
+bool valid_game_id(std::string_view id) {
+    if (id.empty() || id.size() > kMaxGameId) return false;
+    for (char c : id)
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) return false;
+    return true;
+}
+
+void put_game_tag(Writer& w, const GameTag& tag) {
+    w.str(tag.id);
+    put_version(w, tag.version);
+}
+
+std::optional<GameTag> get_game_tag(Reader r) {
+    if (r.remaining() == 0) return std::nullopt;
+    GameTag t;
+    t.id = r.str();
+    t.version = get_version(r);
+    if (!r.ok() || !valid_game_id(t.id)) return std::nullopt;
+    return t;
+}
+
 const char* platform_name(RvPlatform p) {
     switch (p) {
     case RvPlatform::Windows: return "windows";
@@ -80,6 +101,10 @@ int compare_core(const GameVersion& a, const GameVersion& b) {
 
 bool meets_minimum(const GameVersion& ours, const GameVersion& min_online) {
     return !min_online.known() || compare_core(ours, min_online) >= 0;
+}
+
+bool same_online_line(const GameVersion& a, const GameVersion& b) {
+    return !a.known() || !b.known() || (a.major == b.major && a.minor == b.minor);
 }
 
 bool update_available(const GameVersion& ours, const GameVersion& latest) {
@@ -203,6 +228,20 @@ bool valid_code(const std::string& code) {
 
 std::string format_code(const std::string& code) {
     return valid_code(code) ? code.substr(0, 4) + "-" + code.substr(4) : code;
+}
+
+std::string join_secret(const std::string& server, const std::string& code) {
+    return valid_code(code) && !server.empty() ? code + "|" + server : std::string();
+}
+
+bool parse_join_secret(const std::string& secret, std::string& server, std::string& code) {
+    const size_t bar = secret.find('|');
+    if (bar == std::string::npos || bar + 1 >= secret.size()) return false;
+    std::string c = normalize_code(secret.substr(0, bar));
+    if (!valid_code(c)) return false;
+    code = c;
+    server = secret.substr(bar + 1);
+    return true;
 }
 
 std::string normalize_code(const std::string& text) {

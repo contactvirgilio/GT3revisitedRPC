@@ -6,6 +6,7 @@
 #include "app/app.h"
 #include "app/screen_touch_overlay.h"
 #include "app/ui.h"
+#include "platform/render_scale.h"
 
 #include <algorithm>
 #include <cmath>
@@ -27,7 +28,8 @@ constexpr ControlName kNames[] = {
     {"drive.pause", "Pause"},         {"drive.camera", "Camera"},       {"drive.steer", "Steering"},
     {"menu.dpad", "D-pad"},           {"menu.buttons", "Face buttons"}, {"menu.l1", "L1"},
     {"menu.r1", "R1"},                {"menu.select", "Select"},        {"menu.start", "Start"},
-    {"drive.music", "Song buttons"},
+    {"drive.music", "Song buttons"},  {"drive.extra", "Extra button"},
+    {"drive.ghost", "Ghost"},         {"drive.line", "Racing line"},    {"drive.look", "Look back"},
 };
 
 std::string_view control_name(std::string_view key) {
@@ -129,6 +131,7 @@ private:
         shown.mode = TouchConfig::Mode::On;
         shown.opacity = std::max(shown.opacity, 0.6f);
         ctl_.configure(shown);
+        ctl_.set_switches({.ghost = true}); // (GT3 has no racing line to switch)
         ctl_.set_layout(layout_);
     }
 
@@ -447,7 +450,7 @@ private:
         const float row2 = p.y + 6 + 32 + 6, ty = std::floor(row2 + (32 - Ui::kChar) / 2.0f);
         if (sel_.empty()) {
             ui.text_center_in(p.x, p.w, ty,
-                              ui.touch() ? "Tap a control to edit it. Drag to move, pinch to resize."
+                              ui.touch() || platform::is_mobile() ? "Tap a control to edit it. Drag to move, pinch to resize."
                                          : "Click a control to edit it. Drag to move, scroll to resize.",
                               colors::kDim);
             return;

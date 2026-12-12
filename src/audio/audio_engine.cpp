@@ -1,6 +1,7 @@
 #include "audio/audio_engine.h"
 
 #include "audio/music_file.h"
+#include "base/config.h"
 #include "base/log.h"
 #include "vfs/vfs.h"
 
@@ -49,7 +50,18 @@ private:
 bool open_pair(SDL_AudioDeviceID phys, SDL_AudioDeviceID& music, SDL_AudioDeviceID& voices) {
     music = SDL_OpenAudioDevice(phys, &kMusicSpec);
     voices = music ? SDL_OpenAudioDevice(phys, &kVoiceSpec) : 0;
-    if (voices) return true;
+    if (voices) {
+        // Both streams play through the same physical device, so one line describes it.
+        SDL_AudioSpec spec{};
+        int frames = 0;
+        const char* driver = SDL_GetCurrentAudioDriver();
+        if (SDL_GetAudioDeviceFormat(music, &spec, &frames))
+            LOG_INFO("Audio device: %s driver, %s, %d Hz, %d-frame buffer", driver ? driver : "?",
+                     SDL_GetAudioFormatName(spec.format), spec.freq, frames);
+        else
+            LOG_DEBUG("Audio device format unavailable: %s", SDL_GetError());
+        return true;
+    }
     if (music) SDL_CloseAudioDevice(music);
     return false;
 }
@@ -168,6 +180,8 @@ void AudioEngine::set_output_device(const std::string& name) {
 
 void AudioEngine::device_event(const SDL_Event& e) {
     if (e.adevice.recording) return;
+    buffer_device_ = 0, buffer_seconds_ = 0; // asked again by music_audible_position (the default may have moved)
+    if (e.type == SDL_EVENT_AUDIO_DEVICE_FORMAT_CHANGED) return;
     if (device_name_.empty() && device_ != 0) return; // the default follows the system by itself
     request_switch(); // also an immediate retry while no device is open
 }
@@ -266,9 +280,46 @@ void AudioEngine::forget_disc_music() {
     seq_stale_ = true;
 }
 
+std::string AudioEngine::sequence_file(Vfs& vfs, int index) {
+    if (!load_sequences(vfs) || index < 0) return {};
+    std::vector<std::string> names;
+    for (const sound::MusicEntry& e : music_index_)
+        if (int(e.sequence) == index) {
+            if (!e.title.empty()) names.push_back(to_lower(e.title));
+            names.push_back(to_lower(e.name));
+        }
+    if (names.empty()) return {};
+    for (const std::string& f : vfs.list_dir("music/")) {
+        if (f.back() == '/' || music_file_type(f) == MusicFileType::None) continue;
+        const std::string stem = to_lower(f.substr(0, f.rfind('.')));
+        if (std::find(names.begin(), names.end(), stem) != names.end()) return "music/" + f;
+    }
+    return {};
+}
+
+bool AudioEngine::play_sequence_file(Vfs& vfs, const std::string& path, int index, float volume) {
+    if (!music_stream_) return false;
+    std::unique_ptr<MusicStream> stream;
+    try {
+        if (std::optional<Vfs::Stream> s = vfs.open_stream(path))
+            stream = open_music_reader(s->size, std::move(s->read), music_file_type(path), true);
+    } catch (const std::exception& ex) {
+        LOG_ERROR("Cannot play %s: %s", path.c_str(), ex.what());
+    }
+    if (!stream) {
+        LOG_WARN("Cannot decode %s; playing sequence %d", path.c_str(), index);
+        return false;
+    }
+    start_stream(std::move(stream), nullptr, volume, true, path);
+    replaced_sequence_ = index;
+    return true;
+}
+
 bool AudioEngine::play_sequence(Vfs& vfs, int index, float volume) {
     if (seq_stale_) sequencer_.stop(voices_); // the new piece comes from the files read again
     if (!load_sequences(vfs)) return false;
+    if (std::string file = sequence_file(vfs, index); !file.empty() && play_sequence_file(vfs, file, index, volume))
+        return true;
     stop_stream();
     // The request's level is the sequencer's music volume (music §6).
     sequencer_.set_master_volume(bgm::sequence_volume(volume));
@@ -300,7 +351,7 @@ void AudioEngine::set_sfx_volume(float v) {
 
 void SDLCALL AudioEngine::feed_voices(void* user, SDL_AudioStream* stream, int additional, int) {
     auto* self = static_cast<AudioEngine*>(user);
-    if (additional <= 0) return;
+    if (additional <= 0 || self->capture_) return; // (capture: capture() mixes)
     // Render in small blocks so parameter changes land with low latency.
     size_t frames = size_t(additional) / 4;
     if (frames == 0) frames = 1;
@@ -359,6 +410,7 @@ std::unique_ptr<MusicStream> open_ads_music(AdsStream::ReadFn read) {
 void AudioEngine::start_stream(std::unique_ptr<MusicStream> stream, std::shared_ptr<Bytes> data, float volume,
                                bool resume, const std::string& what, float trim) {
     sequencer_.stop(voices_);
+    replaced_sequence_ = -1;
     const u32 rate = stream->sample_rate(), channels = stream->channels();
     SDL_AudioSpec in{SDL_AUDIO_S16, int(channels), int(rate)};
     const double length = rate ? double(stream->total_frames()) / rate : 0.0;
@@ -374,6 +426,7 @@ void AudioEngine::start_stream(std::unique_ptr<MusicStream> stream, std::shared_
         music_ = std::move(stream);
         music_data_ = std::move(data);
         music_finished_ = false;
+        capture_reset_ = true;
         stream_level_ = volume;
         stream_trim_ = trim;
     }
@@ -395,12 +448,14 @@ void AudioEngine::start_stream(std::unique_ptr<MusicStream> stream, std::shared_
 }
 
 void AudioEngine::stop_stream() {
+    replaced_sequence_ = -1;
     // Same lock order as play_stream(): stream, then mutex_, and the device call unlocked.
     if (music_stream_) SDL_LockAudioStream(music_stream_);
     {
         std::lock_guard lock(mutex_);
         music_.reset();
         music_data_.reset();
+        capture_reset_ = true;
         if (music_stream_) SDL_ClearAudioStream(music_stream_);
     }
     if (music_stream_) {
@@ -439,6 +494,20 @@ double AudioEngine::music_position() const {
 
 double AudioEngine::music_audible_position() const {
     if (sequencer_.active() || !music_stream_) return music_position();
+    if (capture_) { // what capture() has taken: the decoded position less what waits to be converted
+        std::lock_guard lock(mutex_);
+        if (!music_) return 0.0;
+        double pos = music_->position_seconds();
+        const double rate = music_->sample_rate();
+        const u32 ch = music_->channels();
+        if (capture_conv_ && !capture_reset_ && rate > 0 && ch > 0) {
+            const int queued = SDL_GetAudioStreamQueued(capture_conv_);
+            if (queued > 0) pos -= double(queued) / (2.0 * ch * rate);
+            const int ready = SDL_GetAudioStreamAvailable(capture_conv_);
+            if (ready > 0) pos -= double(ready) / (4.0 * VoiceMixer::kRate);
+        }
+        return std::max(pos, 0.0);
+    }
     double pos = 0, rate = 0;
     u32 ch = 0;
     {
@@ -452,10 +521,19 @@ double AudioEngine::music_audible_position() const {
     // Queued input (S16 at the stream's rate), then the device's own buffer.
     const int queued = SDL_GetAudioStreamQueued(music_stream_);
     if (queued > 0) pos -= double(queued) / (2.0 * ch * rate);
-    SDL_AudioSpec spec{};
-    int frames = 0;
-    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(music_stream_), &spec, &frames) && frames > 0 && spec.freq > 0)
-        pos -= double(frames) / spec.freq;
+    // The device's own buffer: asked once per device and again after a device event, not on every call
+    // (SDL_GetAudioDeviceFormat takes the device's lock, which the audio thread holds while it mixes, and the race
+    // asks for this position every frame). A default moved to a device of the same format sends no format change
+    // event: the old length can stay then, off by the two buffers' difference, until another device event.
+    const SDL_AudioDeviceID dev = SDL_GetAudioStreamDevice(music_stream_);
+    if (dev != buffer_device_) {
+        buffer_device_ = dev, buffer_seconds_ = 0;
+        SDL_AudioSpec spec{};
+        int frames = 0;
+        if (dev && SDL_GetAudioDeviceFormat(dev, &spec, &frames) && frames > 0 && spec.freq > 0)
+            buffer_seconds_ = double(frames) / spec.freq;
+    }
+    pos -= buffer_seconds_;
     return std::max(pos, 0.0);
 }
 
@@ -500,8 +578,74 @@ void AudioEngine::set_music_volume(float v) {
     voices_.set_bus_gain(VoiceBus::Music, music_volume_);
 }
 
+void AudioEngine::begin_capture() {
+    if (capture_) return;
+    if (music_stream_) SDL_LockAudioStream(music_stream_);
+    {
+        std::lock_guard lock(mutex_);
+        capture_ = true;
+        capture_reset_ = true;
+        if (music_stream_) SDL_ClearAudioStream(music_stream_); // (from here on the music moves as captured)
+    }
+    if (music_stream_) SDL_UnlockAudioStream(music_stream_);
+    if (sfx_stream_) SDL_ClearAudioStream(sfx_stream_);
+    LOG_INFO("Audio: capturing (the device silent)");
+}
+
+void AudioEngine::end_capture() {
+    if (!capture_) return;
+    {
+        std::lock_guard lock(mutex_);
+        capture_ = false;
+        if (capture_conv_) SDL_DestroyAudioStream(capture_conv_), capture_conv_ = nullptr;
+    }
+    LOG_INFO("Audio: capture ended");
+}
+
+void AudioEngine::capture(s16* out, size_t frames, bool music) {
+    if (frames == 0) return;
+    voices_.mix(out, frames);
+    std::vector<s16> m(frames * 2, 0);
+    float gain = 0;
+    {
+        std::lock_guard lock(mutex_);
+        if (music_ && !music_finished_) {
+            const u32 rate = music_->sample_rate(), ch = music_->channels();
+            const SDL_AudioSpec in{SDL_AUDIO_S16, int(ch), int(rate)};
+            if (!capture_conv_) capture_conv_ = SDL_CreateAudioStream(&in, &kVoiceSpec);
+            else if (capture_reset_) SDL_ClearAudioStream(capture_conv_), SDL_SetAudioStreamFormat(capture_conv_, &in, nullptr);
+            capture_reset_ = false;
+            const int want = int(frames * 4);
+            std::vector<s16> buf(1024 * size_t(std::max(ch, 1u)));
+            try {
+                while (capture_conv_ && SDL_GetAudioStreamAvailable(capture_conv_) < want) {
+                    const size_t got = music_->read(buf.data(), 1024);
+                    if (got == 0) {
+                        music_finished_ = true;
+                        SDL_FlushAudioStream(capture_conv_);
+                        break;
+                    }
+                    SDL_PutAudioStreamData(capture_conv_, buf.data(), int(got * ch * sizeof(s16)));
+                }
+            } catch (const std::exception& ex) {
+                LOG_ERROR("Music stream error: %s", ex.what());
+                music_finished_ = true;
+            }
+            if (capture_conv_) SDL_GetAudioStreamData(capture_conv_, m.data(), want);
+            gain = stream_output_gain(stream_level_, music_volume_) * stream_trim_;
+        } else if (capture_conv_ && !capture_reset_) { // (the piece's last converted samples)
+            SDL_GetAudioStreamData(capture_conv_, m.data(), int(frames * 4));
+            gain = stream_output_gain(stream_level_, music_volume_) * stream_trim_;
+        }
+    }
+    if (!music || gain <= 0) return;
+    for (size_t i = 0; i < frames * 2; ++i)
+        out[i] = s16(std::clamp(int(std::lround(float(out[i]) + float(m[i]) * gain)), -32768, 32767));
+}
+
 void SDLCALL AudioEngine::feed(void* user, SDL_AudioStream* stream, int additional, int) {
     auto* self = static_cast<AudioEngine*>(user);
+    if (self->capture_) return; // (capture() takes it)
     std::lock_guard lock(self->mutex_);
     if (!self->music_ || self->music_finished_ || additional <= 0) return;
     const u32 ch = self->music_->channels();

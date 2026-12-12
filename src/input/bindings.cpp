@@ -1,4 +1,5 @@
 #include "input/bindings.h"
+#include "input/extra_controls.h"
 
 #include "base/config.h"
 
@@ -91,6 +92,7 @@ std::string InputSource::to_string() const {
     case Kind::Tilt: return std::string("tilt") + half_suffix(half);
     case Kind::Mouse:
         return code == SDL_BUTTON_RIGHT ? "mouse.right" : code == SDL_BUTTON_MIDDLE ? "mouse.middle" : "mouse.left";
+    case Kind::MouseAxis: return std::string(code == 1 ? "mouse.y" : "mouse.x") + half_suffix(half);
     }
     return "none";
 }
@@ -161,6 +163,13 @@ bool InputSource::parse(std::string_view tok, InputSource& out) {
     }
     if (s.rfind("mouse.", 0) == 0) {
         s.remove_prefix(6);
+        if (!s.empty() && (s.front() == 'x' || s.front() == 'y')) {
+            out.kind = Kind::MouseAxis;
+            out.code = s.front() == 'y' ? 1 : 0;
+            s.remove_prefix(1);
+            out.half = take_half(s);
+            return s.empty();
+        }
         out.kind = Kind::Mouse;
         out.code = s == "right" ? SDL_BUTTON_RIGHT : s == "middle" ? SDL_BUTTON_MIDDLE : SDL_BUTTON_LEFT;
         return s == "left" || s == "right" || s == "middle";
@@ -171,11 +180,26 @@ bool InputSource::parse(std::string_view tok, InputSource& out) {
 std::string PadTarget::to_string() const {
     if (kind == Kind::Button) return std::string(pad_button_name(button));
     if (kind == Kind::Axis) return std::string(pad_axis_name(axis)) + half_suffix(half);
+    if (kind == Kind::Extra) return "Extra" + std::to_string(extra + 1);
+    if (kind == Kind::Gear) return gear == 0 ? "GearR" : "Gear" + std::to_string(gear);
+    if (kind == Kind::Clutch) return "Clutch";
     return "none";
 }
 
 bool PadTarget::parse(std::string_view tok, PadTarget& out) {
     out = PadTarget{};
+    if (tok.size() == 6 && tok.substr(0, 5) == "Extra" && tok[5] >= '1' && tok[5] < char('1' + kExtraControlCount)) {
+        out = extra_control(size_t(tok[5] - '1'));
+        return true;
+    }
+    if (tok == "Clutch") {
+        out = clutch_target();
+        return true;
+    }
+    if (tok.size() == 5 && tok.substr(0, 4) == "Gear" && (tok[4] == 'R' || (tok[4] >= '1' && tok[4] < char('0' + kGearSlotCount)))) {
+        out = gear_slot(tok[4] == 'R' ? 0 : tok[4] - '0');
+        return true;
+    }
     if (auto b = pad_button_from_name(tok)) {
         out.kind = Kind::Button;
         out.button = *b;
@@ -421,7 +445,7 @@ void Profile::bind(const PadTarget& target, const InputSource& source, bool repl
 bool Profile::keyboard_only() const {
     return std::none_of(bindings.begin(), bindings.end(), [](const Binding& b) {
         return b.source.kind != InputSource::Kind::Key && b.source.kind != InputSource::Kind::Mouse &&
-               b.source.kind != InputSource::Kind::None;
+               b.source.kind != InputSource::Kind::MouseAxis && b.source.kind != InputSource::Kind::None;
     });
 }
 
@@ -540,7 +564,62 @@ void add_modern_race_keyboard(Profile& p) {
     p.add("RY+", "key.PageDown");
 }
 
+// The app's defaults for its extra controls (add_extra_control_default).
+struct ExtraDefault {
+    size_t control;
+    std::string preset, sources;
+    bool race;
+};
+std::vector<ExtraDefault>& extra_defaults() {
+    static std::vector<ExtraDefault> v;
+    return v;
+}
+unsigned extra_generation = 0;
+std::array<std::string, kExtraControlCount>& extra_names() {
+    static std::array<std::string, kExtraControlCount> v;
+    return v;
+}
+// The extra controls' defaults of a layout: its own, and the keyboard's in every layout (as its keys are).
+void add_extra_defaults(Profile& p, std::string_view preset, bool race) {
+    for (const ExtraDefault& d : extra_defaults())
+        if (d.race == race && (d.preset == preset || d.preset == "keyboard"))
+            p.add(extra_control(d.control).to_string(), d.sources);
+}
+
 } // namespace
+
+PadTarget gear_slot(int slot) {
+    PadTarget t;
+    t.kind = PadTarget::Kind::Gear;
+    t.gear = u8(std::clamp(slot, 0, kGearSlotCount - 1));
+    return t;
+}
+
+PadTarget clutch_target() {
+    PadTarget t;
+    t.kind = PadTarget::Kind::Clutch;
+    return t;
+}
+
+PadTarget extra_control(size_t i) {
+    PadTarget t;
+    t.kind = PadTarget::Kind::Extra;
+    t.extra = u8(std::min(i, kExtraControlCount - 1));
+    return t;
+}
+void name_extra_control(size_t i, std::string_view name) {
+    if (i < kExtraControlCount) extra_names()[i] = std::string(name);
+}
+std::string_view extra_control_name(size_t i) { return i < kExtraControlCount ? std::string_view(extra_names()[i]) : std::string_view(); }
+void add_extra_control_default(size_t i, std::string_view preset, bool race, std::string_view sources) {
+    if (i < kExtraControlCount) extra_defaults().push_back({i, std::string(preset), std::string(sources), race}), ++extra_generation;
+}
+void clear_extra_controls() {
+    if (!extra_defaults().empty()) ++extra_generation;
+    extra_defaults().clear();
+    for (std::string& n : extra_names()) n.clear();
+}
+unsigned extra_controls_generation() { return extra_generation; }
 
 Profile make_preset(std::string_view name) {
     Profile p;
@@ -558,6 +637,7 @@ Profile make_preset(std::string_view name) {
         p.add("L2", "pad.paddle2");
     }
     add_keyboard(p);
+    add_extra_defaults(p, name, false);
     return p;
 }
 
@@ -579,7 +659,24 @@ Profile make_race_preset(std::string_view layout, std::string_view device_preset
         add_modern_race_pad(p);
     }
     add_modern_race_keyboard(p);
+    add_extra_defaults(p, device_preset, true);
     return p;
+}
+
+namespace {
+MenuRaceCopy& menu_race_copy_set() {
+    static MenuRaceCopy copy;
+    return copy;
+}
+} // namespace
+
+void set_menu_race_copy(MenuRaceCopy copy) { menu_race_copy_set() = std::move(copy); }
+
+std::vector<Binding> menu_race_copy(const Binding& menu) {
+    if (const MenuRaceCopy& copy = menu_race_copy_set()) return copy(menu);
+    Binding b = menu;
+    if (b.target.kind == PadTarget::Kind::Button && b.target.button == PadButton::R3) b.target.button = PadButton::L1;
+    return {b};
 }
 
 std::string_view race_action_name(const PadTarget& t) {
@@ -593,6 +690,13 @@ std::string_view race_action_name(const PadTarget& t) {
         default: return "";
         }
     }
+    if (t.kind == PadTarget::Kind::Gear) {
+        // Ours: an H-pattern shifter's gates (race/h_shifter.h).
+        static constexpr std::string_view kGears[kGearSlotCount] = {"Gear R", "Gear 1", "Gear 2", "Gear 3",
+                                                                    "Gear 4", "Gear 5", "Gear 6", "Gear 7"};
+        return t.gear < kGearSlotCount ? kGears[t.gear] : "";
+    }
+    if (t.kind == PadTarget::Kind::Clutch) return "Clutch";
     if (t.kind != PadTarget::Kind::Button) return "";
     switch (t.button) {
     case PadButton::Cross: return "Accelerate";
@@ -712,19 +816,23 @@ Profile player2_race() {
 // keyboard's around I / J / K / L for player 2.
 const Profile& layout(DeviceKind kind, bool race, BindingSet s, bool player2, bool vr_pad) {
     static const Profile none;
-    static const Profile vr_menu = part_of(make_preset("quest"), BindingSet::Controller);
-    static const std::array<Profile, 8> layouts = [] {
+    static Profile vr_menu;
+    static std::array<Profile, 8> layouts;
+    static std::optional<unsigned> made; // (the extra controls' defaults they hold: extra_controls_generation)
+    if (made != extra_controls_generation()) {
+        made = extra_controls_generation();
+        vr_menu = part_of(make_preset("quest"), BindingSet::Controller);
         auto menu = [](DeviceKind k) { return make_preset(device_kind_preset(k)); };
         auto racing = [](DeviceKind k) { return make_race_preset("modern", device_kind_preset(k)); };
-        return std::array<Profile, 8>{part_of(menu(DeviceKind::Pad), BindingSet::Controller),
-                                      part_of(menu(DeviceKind::Wheel), BindingSet::Controller),
-                                      part_of(menu(DeviceKind::Keyboard), BindingSet::Keyboard),
-                                      part_of(racing(DeviceKind::Pad), BindingSet::Controller),
-                                      part_of(racing(DeviceKind::Wheel), BindingSet::Controller),
-                                      part_of(racing(DeviceKind::Keyboard), BindingSet::Keyboard),
-                                      player2_menu(),
-                                      player2_race()};
-    }();
+        layouts = {part_of(menu(DeviceKind::Pad), BindingSet::Controller),
+                   part_of(menu(DeviceKind::Wheel), BindingSet::Controller),
+                   part_of(menu(DeviceKind::Keyboard), BindingSet::Keyboard),
+                   part_of(racing(DeviceKind::Pad), BindingSet::Controller),
+                   part_of(racing(DeviceKind::Wheel), BindingSet::Controller),
+                   part_of(racing(DeviceKind::Keyboard), BindingSet::Keyboard),
+                   player2_menu(),
+                   player2_race()};
+    }
     if (s == BindingSet::Keyboard) return layouts[player2 ? (race ? 7 : 6) : (race ? 5 : 2)];
     if (kind == DeviceKind::Keyboard || kind == DeviceKind::Joystick) return none; // no defaults
     if (vr_pad && kind == DeviceKind::Pad && !race) return vr_menu; // (its race layout is any pad's)
@@ -811,6 +919,17 @@ bool chord_input_held(const InputSource& s, float v) {
     return v >= 0.5f; // a trigger (0..1) or a stick's positive half
 }
 
+bool chord_input_released(const InputSource& s, float v) {
+    if (!s.is_analog()) return v < 0.5f;
+    if (s.half == InputSource::Half::Negative) return v > -kStickDeadzone;
+    return v < kStickDeadzone; // a trigger, a stick's positive half, a pedal resting at -1
+}
+
+bool same_physical_input(const InputSource& b, const InputSource& c) {
+    if (b.kind != c.kind || b.code != c.code || b.device != c.device) return false;
+    return b.kind != InputSource::Kind::JoyHat || (b.hat_dir & c.hat_dir);
+}
+
 void ActionBindings::bind(PadAction a, const Chord& c, bool replace) {
     std::vector<Chord>& v = chords[static_cast<size_t>(a)];
     if (replace) std::erase_if(v, [&](const Chord& x) { return x.set() == c.set(); });
@@ -851,7 +970,8 @@ void ActionBindings::save(IniDocument& cfg, const std::string& sec) const {
 }
 
 BindingSet binding_set(const InputSource& s) {
-    return s.kind == InputSource::Kind::Key || s.kind == InputSource::Kind::Mouse || s.kind == InputSource::Kind::Tilt
+    return s.kind == InputSource::Kind::Key || s.kind == InputSource::Kind::Mouse || s.kind == InputSource::Kind::Tilt ||
+                   s.kind == InputSource::Kind::MouseAxis
                ? BindingSet::Keyboard
                : BindingSet::Controller;
 }
@@ -891,14 +1011,16 @@ void PlayerBindings::begin_custom(DeviceKind kind, bool race) {
     Profile keys = set(kind, race, BindingSet::Keyboard);
     std::optional<Profile> controller;
     if (kind != DeviceKind::Keyboard) controller = set(kind, race, BindingSet::Controller);
-    // Under "gt3" the menu's R3 looks back in races (race::look_back_held): the copies keep it there.
+    // Under "gt3" the menu's bindings, each as the race reads it (menu_race_copy).
     if (race && race_layout == "gt3") {
-        auto keep_look_back = [](Profile& p) {
-            for (Binding& b : p.bindings)
-                if (b.target.kind == PadTarget::Kind::Button && b.target.button == PadButton::R3) b.target.button = PadButton::L1;
+        auto as_race = [](Profile& p) {
+            std::vector<Binding> out;
+            for (const Binding& b : p.bindings)
+                for (Binding& r : menu_race_copy(b)) out.push_back(std::move(r));
+            p.bindings = std::move(out);
         };
-        keep_look_back(keys);
-        if (controller) keep_look_back(*controller);
+        as_race(keys);
+        if (controller) as_race(*controller);
     }
     keys.name = "custom";
     slot(kind, race, BindingSet::Keyboard) = std::move(keys);

@@ -26,7 +26,8 @@ sim::Quat rolled(const sim::Quat& q, float a) {
 
 RaceScreen::RaceScreen(MenuLaunch l, CustomCamera edit, bool is_new) : RaceScreen(std::move(l)) {
     // Reset's places, by anchor: following the car, the chase view; fixed to it, over the roof;
-    // the hood's centred seat at 55 degrees, half its body roll; the driver's seat, the in-car view.
+    // the hood's centred seat at 55 degrees, half its body roll; the roof's seat aimed as the
+    // fixed anchor's roof view; the driver's seat, the in-car view.
     editor_ = std::make_unique<CameraEditor>(std::move(edit), is_new, [this](CustomCamera::Mount m) {
         const sim::VehicleSetup setup = vehicle_ ? vehicle_->setup() : sim::VehicleSetup{};
         CustomCamera c;
@@ -37,6 +38,12 @@ RaceScreen::RaceScreen(MenuLaunch l, CustomCamera edit, bool is_new) : RaceScree
             c.fov = 55;
             c.body_roll = 0.5f;
             break;
+        case CustomCamera::Mount::Roof: { // 0.9 m down at 10 m, as CameraMode::Roof
+            const CustomCamera roof = camera_.preset(CameraMode::Roof, setup);
+            c.offset = {};
+            c.pitch = roof.pitch, c.fov = roof.fov;
+            break;
+        }
         case CustomCamera::Mount::Incar: c = camera_.preset(CameraMode::Bumper, setup); break;
         case CustomCamera::Mount::Follow:
         default: c = camera_.preset(CameraMode::Chase, setup); break;
@@ -60,7 +67,7 @@ void RaceScreen::start_camera_editor(App& app) {
     camera_.set_look(0, 0);
     editor_->begin();
     apply_editor_camera();
-    bind_hood(camera_, hood_bound_, car_visual_.get());
+    bind_camera_car(camera_, camera_car_, car_visual_.get());
     camera_.snap(render_state_);
     camera_.update(render_state_, vehicle_->setup(), PadState{}, 1.0 / 60.0);
     silence(app);
@@ -75,7 +82,7 @@ void RaceScreen::apply_editor_camera() {
 }
 
 void RaceScreen::update_camera_editor(App& app, double dt) {
-    switch (editor_->update(app, editor_scene(), dt)) {
+    switch (editor_->update(app.menu(), app.input().menu_pad(), editor_scene(), dt)) {
     case CameraEditor::Result::Save: {
         std::vector<CustomCamera> cams = load_custom_cameras(app.config());
         const CustomCamera& c = editor_->camera();
@@ -101,7 +108,7 @@ void RaceScreen::update_camera_editor(App& app, double dt) {
     apply_editor_camera();
     camera_.set_track_distance(track_->distance_of(render_state_.position));
     camera_.set_lap(lap_count());
-    bind_hood(camera_, hood_bound_, car_visual_.get());
+    bind_camera_car(camera_, camera_car_, car_visual_.get());
     camera_.update(render_state_, vehicle_->setup(), PadState{}, dt);
 }
 

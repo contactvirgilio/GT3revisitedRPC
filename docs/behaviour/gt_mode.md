@@ -255,6 +255,12 @@ of 0.5, 0.75 and 1.0 (§23).
 
 - **Capacity** 200 cars (`kMaxGarageCars`). A new car (bought, prize or traded) goes to
   the head of the list and gets the next serial number. The ride car stays the same car.
+- **ASM and TCS of a new car.** A bought or prize car comes with its stock settings, as in
+  GT3. Not in the original: Settings → General → New cars (`[game] new_car_asm` /
+  `new_car_tcs`) can start them with ASM or TCS at Level 0, the lowest step of the
+  settings menu (§14), on cars whose part has that slider. Settings never make a car tuned
+  (§8), so it still enters events for normal cars. A traded car keeps its settings. On
+  Gran Turismo Concept the same applies to a class entry's garage car when it is first made.
 - **The first car** in an empty garage becomes the ride car (so does any car added while
   there is no ride car). After buying a car when
   the player already has a ride car, the dealer asks whether to ride the new one; with no
@@ -311,13 +317,16 @@ with the weight-reduction and body parts, without the 120 kg the race adds: an R
 1,560 kg is 1,450, 1,388 and 1,326 kg with stages 1, 2 and 3.
 
 The built torque T is the peak torque (kgf·m, from the same samples as the power) × 10,
-converted with the power's factor (× 0.98619 where the power is in HP, BHP or CV, whatever
-the torque's unit) and truncated. The garage page shows T × 0.1 with one decimal, the
-torque's unit and the torque peak's rpm: a new R34's 45.6 kgf·m is "45.0ft.lb/4500rpm" on
-NTSC-U. The dealer page shows the catalog torque instead: the engine's kgf·m × 100 in the
-language's unit (ft.lb: × 7.2329), truncated, with two decimals and the catalog rpm
-("489.66ft.lb/3700rpm" for a Viper GTS); a car without one shows nothing. Both pages show
-the fitted engine's displacement text ("2568cc").
+converted with the power's factor (× 0.98619 where the power is in HP, BHP or CV,
+whatever the torque's unit) and truncated; the torque-to-weight ratio uses it. The garage
+page shows the peak torque × 10 converted to the torque's unit (ft.lb: × 7.2329),
+truncated, then × 0.1 with one decimal, the torque's unit and the torque peak's rpm: a
+new R34's 45.6 kgf·m is "330.3ft.lb/4500rpm" on NTSC-U. GT3 prints T × 0.1 there instead,
+so NTSC-U shows the kgf·m figure labeled ft.lb ("45.0ft.lb/4500rpm"); this engine shows
+the torque in the unit its label names. The dealer page shows the catalog torque instead:
+the engine's kgf·m × 100 in the language's unit (ft.lb: × 7.2329), truncated, with two
+decimals and the catalog rpm ("489.66ft.lb/3700rpm" for a Viper GTS); a car without one
+shows nothing. Both pages show the fitted engine's displacement text ("2568cc").
 
 The ratios are computed in single precision, truncated to whole numbers and shown with three
 decimals and no unit:
@@ -386,6 +395,10 @@ the matching rear tire. Rally cars (car category 2, car +0xF1) also own dirt tir
    +0x08 must equal the car (`ts/not_exist`). A turbo car, for example, has no NA tune;
 4. the credits cover the part's price (`00cmn/no_money`).
 
+The weight reduction stages are bought in order: on the shop's Others page (`ts/ts_ot`)
+stage 2's button refuses, at half brightness, until stage 1 is owned, and stage 3's until
+stage 2 is (`enabled`, `src/game/gt_mode_menu/prechecks.cpp`). No other part has an order.
+
 Buying takes the price and marks the goods owned. A front tire also marks its rear
 tire. A tire set costs the front record's price, and the rear record counts as free.
 The shop's price widgets show "Purchased" for goods the car owns and "----" for parts
@@ -416,7 +429,8 @@ that do not exist. Measured on an R34 GT-R: turbo stages 1–4 cost 4,800 / 13,5
    | traction control | TCS level |
    | stability control | ASCC words |
 
-4. A front tire also fits the matching rear tire.
+4. A front tire also fits the matching rear tire. This is the shop's rule only: Change
+   Parts fits one end at a time (§14).
 
 A fitted change counts as "tuned" (§8). The shop shows the power before and after a
 part (`power_with`: the same peak computation on a copy with the part fitted). After
@@ -447,6 +461,16 @@ disc there are 151 dealer cars. 124 of them can be bought (no not-for-sale flag)
 (`gtmode_disc_catalog`). The price is the catalog price (car +0xEC). A car whose
 not-for-sale flag (car +0xF0 bit 0) is set shows "----" as its price, both on the
 dealer's list and on the dealer's car page.
+
+**Opel and Vauxhall.** The PAL disc has an Opel dealer (Germany) and a Vauxhall dealer (UK)
+with the same three cars: the Speedster / VX220, the Astra Touring Car and the Calibra Touring
+Car, each with its own model, badges and decals. The original shows only the Vauxhall dealer in
+British English and only the Opel dealer in the other languages. Ours shows both in every
+European language, and the world map's maker lines name both (issue 633). The disc's
+French, German, Italian and Spanish layouts hold the TVR icon in the unused Vauxhall button's
+place, so that button borrows its icon from the British English layout. Race opponents,
+arcade car lists, prize cars and licence S-1 still follow the language, as in the original.
+The North American disc has no Vauxhall cars and shows only Opel.
 
 **Paint.** On a dealer car page, Up / Down picks a paint from the car's model list in
 `carcolor.db`. The index resets to 0 whenever the focused car changes, and the car is
@@ -509,8 +533,16 @@ event-record bytes (`docs/formats/database.md`, table 32). Each rule fails on it
 | Aspiration | +0x1F5: 1 NA only, 2 turbo only | its fitted turbine kit makes it turbo (record +0x11 ≠ 0) when NA is asked, or NA when turbo is asked |
 | Car class | +0x1F4: 1 race car, 2 tuned, 3 production | 1: a production car (category 0); 2: not tuned; 3: a race / rally car, or tuned |
 
-A car is **tuned** when any fitted part (the wheel slot aside) differs from its stock
-part, or when its settings differ from the stock settings of its stock parts.
+A car is **tuned** when any fitted part (the tires and the wheel slot aside) differs from
+its stock part, or when one of these parts is above its kind's first stage: brakes, brake
+controller, drivetrain, transmission, suspension, LSD, weight reduction, racing
+modification, port polish, engine balance, displacement, computer, NA tune, turbo,
+flywheel, clutch, muffler, ASM and TCS; the driveshaft too unless the drivetrain is FF,
+MR or RR, and the intercooler only with a turbo. A missing part counts as the first
+stage. So a tuner car (Spoon, Mugen, Mines, Nismo R-tune...) is tuned as it comes.
+Settings and tires never count: a stock car with changed settings, or on sports or
+racing tires, is still a normal car (`gtmode_disc_normal_car_rule`; the tires checked
+for issue 620 in PCSX2 on the NTSC-U v1.10 disc and in that disc's code).
 
 `GtMode::can_enter` turns the result into one popup:
 
@@ -905,7 +937,9 @@ the old value is kept. A part change that would break them opens `not_to_change`
 tires cannot be changed for a dirt event (`dirt_tire_only`).
 
 **Part change pages.** The `chg/` pages list the parts the car owns. Choosing one fits
-it at once (§6.3), plays the `ok` sound and saves (the racing brake item plays none).
+it at once (§6.3 steps 1–3), plays the `ok` sound and saves (the racing brake item plays
+none). Front and rear tires are separate pages: a front tire leaves the rear tires as
+they are, and the other way round.
 Items for goods the car does not own are disabled (the `disable` sound). The
 `attach_*` marks show what is fitted. A stage-0 item also counts as fitted when the
 car has its stock part. Port polish, engine balance, displacement and weight reduction
@@ -1158,7 +1192,7 @@ trial with no ranking yet shows its seeded records (§16).
 There are always three rows; a place with no entry shows no name, no time ("--'--.---" in
 the font's long dashes, presentation §D10) and a speed of " 0.0 km/h" (or " 0.0 mph"). A top speed is printed "%4.1f %s", rounded to tenths, in
 the race screens' unit (the game data's, mph on NTSC-U, km/h × 0.62139; the `[race]
-units` setting, Settings → Display → Speed units, overrides it): 200 km/h reads
+units` setting, Settings → General → Speed units, overrides it): 200 km/h reads
 "124.3 mph". The free time trial's list shows each entry's car name in its car column,
 "---" for an entry without a car. The
 quick menu's Records item opens the run's ranking on the records page (a free run: its

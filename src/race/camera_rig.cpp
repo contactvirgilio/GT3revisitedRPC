@@ -129,7 +129,21 @@ void CameraRig::snap(const sim::VehicleState& s) {
     last_cut_.reset(); // (the eye jumps)
 }
 
+void CameraRig::set_free_view(const render::Vec3& eye, const render::Mat4& view, float fovy, float focus) {
+    if (!free_) free_ = Kept{eye_, view_, fovy_, focus_};
+    eye_ = eye, view_ = view, fovy_ = fovy, focus_ = focus;
+    eye_velocity_ = {}, last_eye_ = eye_;
+}
+
+void CameraRig::clear_free_view() {
+    if (!free_) return;
+    eye_ = free_->eye, view_ = free_->view, fovy_ = free_->fovy, focus_ = free_->focus;
+    last_eye_ = eye_;
+    free_.reset();
+}
+
 void CameraRig::update(const sim::VehicleState& s, const sim::VehicleSetup& setup, const PadState& pad, double dt) {
+    if (free_) return; // (photo mode: the view is set_free_view's)
     place(s, setup, pad, dt);
     // The listener's motion for the sounds' Doppler: the eye's displacement, restarted at a cut.
     const std::pair<Shot, int> cut{shot(), director_ ? director_->cut_serial() : -1};
@@ -150,6 +164,11 @@ CameraSound CameraRig::sound_kind() const {
     case CameraMode::Tv: return replay_car_mount_ ? CameraSound::Cockpit : CameraSound::Other;
     default: return CameraSound::Other;
     }
+}
+
+void CameraRig::set_car_mounts(const std::vector<CarMount>& mounts) {
+    if (mounts.size() >= 2) point_[0] = mounts[0].pos, point_[1] = mounts[1].pos;
+    else point_[0] = kFallbackPoint0, point_[1] = kFallbackPoint1;
 }
 
 void CameraRig::place(const sim::VehicleState& s, const sim::VehicleSetup& setup, const PadState& pad, double dt) {
@@ -201,7 +220,7 @@ void CameraRig::place(const sim::VehicleState& s, const sim::VehicleSetup& setup
         look_ = wrap(look_ + (target - look_) * (1 - std::exp(-kLookRate * fdt)));
         if (aim == 0 && std::fabs(look_) < 1e-4f) look_ = 0; // back in front: the view exactly as without
     }
-    // GT3's in-car vibration (on-board camera, view point 0 only), once per 60 Hz camera update.
+    // GT3's in-car vibration (OnBoardCamera, view point 0 only), once per 60 Hz camera update.
     // Amplitude A = sum over the wheels of |slip ratio| 0.3 + |slip angle| / (pi/2), at most 3;
     // speed factor S = speed clamped to 10..120 km/h over 120 km/h. On about half the updates
     // each axis is kicked by (r - 0.5) A 250 through the shaker lag (v' = (du - 12 v)/60, x' = v/60);
@@ -363,10 +382,11 @@ void CameraRig::place(const sim::VehicleState& s, const sim::VehicleSetup& setup
                 du = render::cross(rd, d);
             }
         }
-        // The eye in the mount's frame: the offset, or the bonnet mount the car's shape gives.
+        // The eye in the mount's frame: the offset, or the hood or roof seat the car's shape gives.
         const render::Vec3 e = driver_eye() + turn.transform_point(
-            c->mount == CustomCamera::Mount::Hood ? hood_camera_eye(hood_profile_, setup, *c) - driver_eye()
-                                                : c->offset);
+            c->mount == CustomCamera::Mount::Hood   ? hood_camera_eye(hood_profile_, setup, *c) - driver_eye()
+            : c->mount == CustomCamera::Mount::Roof ? roof_camera_eye(hood_profile_, setup, *c) - driver_eye()
+                                                    : c->offset);
         d = turn.transform_point(d), du = turn.transform_point(du);
         // Would the body block the view? The eye over the body's footprint and near it, body
         // behind it, looking back across it (the body's box from the hood profile, else the setup).
@@ -380,20 +400,14 @@ void CameraRig::place(const sim::VehicleState& s, const sim::VehicleSetup& setup
             }
             const bool over = e.x > lo.x - 0.1f && e.x < hi.x + 0.1f && e.z > lo.z - 0.1f && e.z < hi.z + 0.1f &&
                               e.y > lo.y - 0.5f && e.y < hi.y + kNearBody;
-            body_blocks_ = over && e.z < hi.z - 0.3f && d.z > kLookBack; // (local z is back)
+            // (A roof camera's look back is over the roof, the way it was set up to see.)
+            body_blocks_ = over && e.z < hi.z - 0.3f && d.z > kLookBack && c->mount != CustomCamera::Mount::Roof; // (local z is back)
         }
         auto world = [&](const render::Vec3& v) { return r * v.x + u * v.y - f * v.z; }; // (local z is back)
         eye_ = origin + world(e);
         // Body roll (the car mounts): the eye stays on the car while the view rolls with that
         // share of the body's roll and levels the rest out (1: the in-car look, 0: the horizon).
-        const float lock = c->mount == CustomCamera::Mount::Follow ? 0.0f : 1.0f - c->body_roll;
-        if (lock > 0 && std::fabs(f.y) < 0.999f) {
-            const render::Vec3 w{0, 1, 0};
-            const render::Vec3 u0 = render::normalize(w - f * render::dot(w, f));
-            const render::Vec3 axis = render::cross(f, u0);
-            const float roll = std::atan2(render::dot(render::cross(u0, u), f), render::dot(u0, u));
-            u = render::normalize(u0 * std::cos(roll * (1.0f - lock)) + axis * std::sin(roll * (1.0f - lock)));
-        }
+        if (c->mount != CustomCamera::Mount::Follow) u = roll_share_up(f, u, c->body_roll);
         const render::Vec3 rv2 = render::normalize(render::cross(f, u));
         mount_frame_ = render::Mat4::from({rv2.x, rv2.y, rv2.z, 0, u.x, u.y, u.z, 0, -f.x, -f.y, -f.z, 0, 0, 0, 0, 1});
         auto vworld = [&](const render::Vec3& v) { return rv2 * v.x + u * v.y - f * v.z; };
@@ -419,7 +433,7 @@ void CameraRig::place(const sim::VehicleState& s, const sim::VehicleSetup& setup
         render::Vec3 target = aim + render::Vec3{0, 0.7f, 0};
         director_record_ = -1;
         director_haze_ = false;
-        replay_on_board_ = replay_car_mount_ = false;
+        replay_on_board_ = replay_on_partner_ = replay_car_mount_ = false;
         if (director_) {
             ReplayDirector::Shot shot =
                 director_->update(track_s_, lap_, aim, dt, 16.0f / 9.0f, replay_pair ? &*replay_pair : nullptr);
@@ -435,6 +449,9 @@ void CameraRig::place(const sim::VehicleState& s, const sim::VehicleSetup& setup
                 fovy_ = 0.9f;
                 focus_ = 100.0f;
                 replay_car_mount_ = true;
+                // An on-board mount: GT3's passes skip the car the camera rides (the eye is inside its nose).
+                replay_on_board_ = true;
+                replay_on_partner_ = other;
                 break;
             }
             // View mode 1's procedural cameras (presentation §G15) on the followed car, planned
@@ -557,6 +574,16 @@ CustomCamera CameraRig::preset(CameraMode m, const sim::VehicleSetup& setup) con
     }
     c.clamp();
     return c;
+}
+
+render::Vec3 roll_share_up(const render::Vec3& f, const render::Vec3& u, float share) {
+    if (share >= 1 || std::fabs(f.y) >= 0.999f) return u;
+    const render::Vec3 w{0, 1, 0};
+    const render::Vec3 u0 = render::normalize(w - f * render::dot(w, f));
+    const render::Vec3 axis = render::cross(f, u0);
+    const float roll = std::atan2(render::dot(render::cross(u0, u), f), render::dot(u0, u));
+    const float k = std::max(share, 0.0f);
+    return render::normalize(u0 * std::cos(roll * k) + axis * std::sin(roll * k));
 }
 
 render::Mat4 CameraRig::custom_seat(bool level, const render::Vec3& nudge) const {

@@ -9,6 +9,7 @@
 #include "race/interp.h"
 #include "race/exact_setup.h"
 #include "race/net_race.h"
+#include "sim/exact/hybrid.h"
 #include "sim/exact/pad_read.h"
 #include "sim/exact/race.h"
 #include "sim/exact/race_record.h"
@@ -85,6 +86,10 @@ u16 frame_value(float u, const std::function<ex::F(ex::F)>& shape) {
 // a wheel's pedal curves) is that pressure's fraction (from c on: the shaping's own least step).
 ex::PadFrame pad_frame(const PadState& p, const ExactHuman& h, const ex::ProgramData& d, const ex::PadConstants& k) {
     ex::PadFrame f = ex::pad_read(pad_reading(p, h), d);
+    if (p.has_clutch) { // ours: a clutch pedal (sim::exact::pedal_clutch)
+        f.flags = u8(f.flags | ex::kPadClutch);
+        f.clutch = p.clutch;
+    }
     if (h.original_response) return f;
     const ex::F one = ex::F::raw(0x3F800000);
     const std::function<ex::F(ex::F)> plain = [&](ex::F x) { return x + k.analog_jump * (one - x); };
@@ -188,7 +193,7 @@ public:
     };
 
     explicit ExactField(const FieldConfig& cfg) : cfg_(cfg), opts_(cfg.exact), player_(*this, 0) {}
-    // The visit's free run recorders as the run leaves them (the race's end closes its recordings).
+    // The visit's free run recorders as the run leaves them (the race's end closes its recordings, 0x17AA48).
     ~ExactField() override {
         if (visit_ && race_)
             if (const ex::SoloRecorders* s = race_->recorders()) *visit_ = *s, visit_->end();
@@ -217,23 +222,33 @@ public:
             return false;
         }
         if (opts_.playback) return build_playback(db, error);
-        const int slots = std::min(int(course_->query->grid().size()), 8); // (a race has at most 8 cars)
+        // The course's grid slots (GT3's races: at most 8 cars). A bigger field of our own (FieldConfig::made_grid) has up to
+        // kMaxCars, the places past the course's table made along its main line (sim/exact/start.h made_grid_slot).
+        const int table = std::min(int(course_->query->grid().size()), int(ex::kGt3Cars));
+        const int main_line = course_->ai.resolve(6);
+        const bool made = cfg_.made_grid && table > 0 && main_line >= 0 && !course_->ai.lines[size_t(main_line)].empty() &&
+                          (opts_.kind == ex::Conductor::SinglePlayer || opts_.kind == ex::Conductor::FreePractice ||
+                           opts_.kind == ex::Conductor::BattleMP); // (the last: online)
+        const int slots = made ? int(ex::kMaxCars) : table;
         if (slots < humans_) {
             if (error) *error = "the course has no start grid for the race";
             return false;
         }
         const data::Event* ev = cfg_.event.empty() ? nullptr : db.event(cfg_.event);
-        const bool solo = exact_solo_kind(opts_.kind);
+        // The pace-car test (Concept's RaceTraining) is the licence test with one computer car, the given opponent: the solo
+        // modes' race information, a race's field.
+        const bool training = opts_.kind == ex::Conductor::Training;
+        const bool solo = exact_solo_kind(opts_.kind) || training;
         std::vector<std::string> labels = cfg_.opponents;
-        if (labels.empty() && ev && !battle) labels = ev->entries;
-        // The player alone (and a ghost car); free practice runs the race's field (GT3's race information with
-        // every entry, the race's start-up giving the conductor a car for each).
-        if (solo && opts_.kind != ex::Conductor::FreePractice) labels.clear();
+        if (labels.empty() && ev && !battle && !training) labels = ev->entries;
+        // The player alone (and a ghost car); free practice runs the race's field (0x1330E0: GT3's race information with
+        // every entry, RaceBase::vf9 giving the conductor a car for each).
+        if (solo && opts_.kind != ex::Conductor::FreePractice && !training) labels.clear();
         if (int(labels.size()) > cfg_.max_opponents) labels.resize(size_t(std::max(0, cfg_.max_opponents)));
         // Never more cars than the course's grid slots, as GT3's menus never make such a field (every event's cars fit its
         // course; the arcade's dirt races are one against one). The race start itself reads a slot past the grid table as the
         // program does (what follows the table in the road block: cars mostly off the road), but no game path asks for one.
-        const int max_opp = slots - humans_;
+        const int max_opp = std::max(0, slots - humans_ - int(cfg_.remote.size())); // (online: the players' places too)
         if (int(labels.size()) > max_opp) {
             LOG_WARN("Race (exact): %zu opponents on a %d-slot grid: %d race", labels.size(), slots, max_opp);
             labels.resize(size_t(max_opp));
@@ -249,14 +264,18 @@ public:
         for (size_t i = 0; i < labels.size(); ++i) {
             const std::string& l = labels[i];
             std::string err;
-            std::optional<ex::Equipment> eq = exact_equipment(db, {l}, &err);
+            const ExactCarSource src = i < cfg_.opponent_sources.size() && !cfg_.opponent_sources[i].label.empty()
+                                           ? cfg_.opponent_sources[i]
+                                           : ExactCarSource{l};
+            std::optional<ex::Equipment> eq = exact_equipment(db, src, &err);
             if (!eq) {
                 LOG_WARN("Race (exact): opponent %s: %s", l.c_str(), err.c_str());
                 continue;
             }
             if (cfg_.grid_by_power) figure.push_back(exact_grid_figure(db, *data_, *eq, cfg_.grid_hp));
             std::optional<ex::DriverOverrides> driver;
-            if (i < cfg_.opponent_skills.size())
+            if (i < cfg_.opponent_drivers.size() && cfg_.opponent_drivers[i]) driver = *cfg_.opponent_drivers[i];
+            else if (i < cfg_.opponent_skills.size())
                 if (const data::Event* skill = db.event(cfg_.opponent_skills[i]); skill && skill->bytes.size() >= 0x1F4)
                     driver = ex::driver_overrides(ex::race_config(skill->bytes));
             opps.push_back({l, *eq, driver});
@@ -265,13 +284,23 @@ public:
         // The players behind the opponents (or on the given slot), player 2 next; the opponents on the other slots in their
         // order.
         int p1 = std::clamp(cfg_.player_slot >= 0 ? cfg_.player_slot : n_opp, 0, slots - 1);
+        // Ours (Expert mode > Shuffle grid): the player at the field's 80% place (race::shuffle_player_place), not on the
+        // given slot; the opponents draw the places left below.
+        if (cfg_.shuffle_grid) p1 = std::min(shuffle_player_place(n_opp + 1) - 1, slots - 1);
         int p2 = p1 + 1 < slots ? p1 + 1 : p1 - 1;
         std::vector<int> free;
+        auto remote_slot = [&](int s) {
+            return std::any_of(cfg_.remote.begin(), cfg_.remote.end(), [&](const FieldConfig::Remote& r) { return r.slot == s; });
+        };
         for (int s = 0; s < slots; ++s)
-            if (s != p1 && !(humans_ > 1 && s == p2)) free.push_back(s);
+            if (s != p1 && !(humans_ > 1 && s == p2) && !remote_slot(s)) free.push_back(s);
         std::vector<int> place(opps.size());
         for (size_t i = 0; i < place.size(); ++i) place[i] = int(i);
-        if (cfg_.grid_by_power) place = gt_grid_places(figure);
+        // The attempt's drawn seed (FieldConfig::shuffle_seed: one draw shared by the attempt's builds, so the pre-race
+        // entry list shows the grid the race starts on) or a fresh draw here.
+        if (cfg_.shuffle_grid)
+            place = shuffle_grid_places(n_opp, cfg_.shuffle_seed ? *cfg_.shuffle_seed : shuffle_grid_seed());
+        else if (cfg_.grid_by_power) place = gt_grid_places(figure);
         std::vector<int> slot_of(opps.size());
         for (size_t i = 0; i < place.size(); ++i) slot_of[i] = free[size_t(place[i])];
         // A free practice's grid (the pre-race menus after it): a slot for every car, each once.
@@ -291,17 +320,28 @@ public:
                          g.size(), opps.size() + 1);
             }
         }
+        if (cfg_.grid_by_power || cfg_.shuffle_grid) {
+            std::string grid;
+            for (size_t i = 0; i < opps.size(); ++i)
+                grid += (grid.empty() ? "" : ", ") + opps[i].label + " " + std::to_string(slot_of[i] + 1);
+            LOG_INFO("Race (exact): the grid %s (place 1 pole): %s",
+                     cfg_.shuffle_grid ? "drawn at random" : "by weight per power", grid.c_str());
+        }
         // The setup.
         ex::RaceSetup rs;
         rs.data = data_.get();
         rs.db = &db;
         rs.course = course_;
+        rs.made_grid = made ? ex::MadeGrid::On : ex::MadeGrid::Off;
+        rs.section = opts_.section && opts_.kind == ex::Conductor::SinglePlayer;
+        rs.section_start = opts_.section_start, rs.section_finish = opts_.section_finish;
         static const std::vector<u8> kNoEvent(0x200, 0);
         rs.event = ev && ev->bytes.size() >= 0x1F4 ? ev->bytes : ByteSpan(kNoEvent.data(), kNoEvent.size());
         ex::RaceConfig own_rules{};
-        if (cfg_.no_rubber_band) {
+        if (cfg_.no_rubber_band || opts_.wear_x > 0) {
             own_rules = ex::race_config(rs.event);
-            ex::clear_rubber_band(own_rules);
+            if (cfg_.no_rubber_band) ex::clear_rubber_band(own_rules);
+            if (opts_.wear_x > 0) apply_wear_x(own_rules, opts_.wear_x, db);
             rs.rules = &own_rules;
         }
         rs.course_category = exact_course_category(db, opts_.course);
@@ -312,7 +352,7 @@ public:
         rs.laps = opts_.laps;
         if (solo) {
             // The licence test's and machine test's laps byte is their type: the event's. The race information's words.
-            if (opts_.kind == ex::Conductor::License || opts_.kind == ex::Conductor::MachineTest || opts_.laps <= 0) rs.laps = -1;
+            if (ex::licence_kind(opts_.kind) || opts_.kind == ex::Conductor::MachineTest || opts_.laps <= 0) rs.laps = -1;
             for (size_t k = 0; k < 4; ++k) rs.session.sector[k] = opts_.session[k];
             rs.session.lap = opts_.session[4];
             rs.licence_times = opts_.licence_times;
@@ -326,15 +366,16 @@ public:
         } else {
             rs.start_type = 2;
         }
-        // The solo modes' start (the race's start-up: the time trial's and free run's start type a moving start, the base conductor's
+        // The solo modes' start (RaceBase::vf9: the time trial's and free run's virtual 9 a moving start, the base conductor's
         // none with the configuration's +0 set).
         if (solo)
             rs.start_type = ev && ev->bytes.size() >= 0x1F4 ? demo_start_type(*ev, opts_.kind)
                             : opts_.kind == ex::Conductor::TimeTrial || opts_.kind == ex::Conductor::FreeRun ? 3
                                                                                                                  : 2;
-        if (!cfg_.remote.empty()) { // the i.LINK battle: four seconds on the grid, the race's laps, no tyre wear or catch-up
+        if (!cfg_.remote.empty()) { // the i.LINK battle: four seconds on the grid, the race's laps, the lobby's tyre wear, no catch-up
             rs.start_type = 1, rs.countdown = 0;
             rs.battle_laps = opts_.laps;
+            rs.battle_wear = cfg_.battle_wear ? 2 : 0; // (the split-screen battle's setting: GT3's i.LINK menus have none)
         }
         if (battle) {
             rs.start_type = -1; // the split-screen battle: no countdown
@@ -380,16 +421,16 @@ public:
             rs.entries.push_back(*e2);
         }
         bool ghost_entry = false;
-        if (opts_.ghost && !opts_.ghost->entries.empty()) { // the whole-run ghost: its run's car 0, on the pad
+        if (opts_.ghost && !opts_.ghost->entries.empty() && !training) { // the whole-run ghost (none with the pace car): its run's car 0, on the pad
             ex::StartEntry g = opts_.ghost->entries[0];
             g.human = 1, g.player = true;
             g.car = 0;
             rs.entries.push_back(g);
-            rs.ghost_switch = 1; // (drawn translucent: the draw mode 2)
+            rs.ghost_switch = 1; // (drawn translucent: 0x1E0668's draw mode 2)
             ghost_entry = true;
         } else if (opts_.kind == ex::Conductor::FreeRun && opts_.free_run_ghost && slots >= 2) {
             // The free run's ghost car: the player's car once more on the next slot with an input device (the ghost's
-            // playback), driven from the race's recorders; the start's entry set-up flags car 1 a ghost (F +0x3EA = 2).
+            // playback), driven from the race's recorders; the start's virtual 24 flags car 1 a ghost (F +0x3EA = 2).
             ex::StartEntry g = *e1;
             g.grid_slot = p2;
             rs.entries.push_back(g);
@@ -427,15 +468,16 @@ public:
                 if (error) *error = "remote player's car " + r.car + ": " + err;
                 return false;
             }
+            e->driver = r.driver; // (a CPU car's: its prediction's AI)
             remote_cars.push_back(h.car.label);
             rs.entries.push_back(*e);
         }
         // The solo modes' recorders (the race object's: the player's device recording the run, the ghost's playing, the free
         // run's lap recording and best lap): a free run's carried from the visit's runs, a whole-run ghost's recording on the
-        // ghost's device (the kind 0).
+        // ghost's device (0x17AAD8's kind 0).
         if (solitaire(opts_.kind)) {
             const bool fr = opts_.kind == ex::Conductor::FreeRun;
-            ex::SoloRecorders r = fr && opts_.free_run ? *opts_.free_run : ex::SoloRecorders(fr);
+            ex::SoloRecorders r = fr && opts_.free_run ? *opts_.free_run : ex::SoloRecorders(fr, ex::later_store(data_->behaviour()));
             r.ghost_option = opts_.ghost_option;
             if (opts_.ghost && ghost_entry) r.run_to_ghost(ex::run_recording_of(*opts_.ghost));
             r.start();
@@ -463,7 +505,7 @@ public:
         for (size_t j = 0; j < cfg_.remote.size(); ++j) race_->set_posed(first_remote_ + int(j), true);
         rs_ = rs;
         rec_ = std::make_shared<ex::RaceRecord>(ex::RaceRecord::of(rs, opts_.course));
-        rec_->data = exact_data_fingerprint(db, rs.entries, opts_.course_bytes());
+        rec_->data = exact_data_fingerprint(db, rs.entries, opts_.course_bytes(), course_);
         change({0, ex::RaceChange::StartCountdown});
         finish_build(db, rs, car_labels, n_opp, p1);
         return true;
@@ -487,7 +529,7 @@ public:
             d->set_behaviour(r.behaviour);
             data_ = d;
         }
-        if (r.data && r.data != exact_data_fingerprint(db, r.entries, opts_.course_bytes())) {
+        if (r.data && r.data != exact_data_fingerprint(db, r.entries, opts_.course_bytes(), course_)) {
             if (error) *error = "the replay was recorded with other car or course data";
             return false;
         }
@@ -500,15 +542,15 @@ public:
         ex::RaceSetup rs = r.setup(*data_, db, course_);
         if (opts_.logger) rs.logger = 1; // (the Analyzer's pass over the replay)
         if (opts_.logger_record) rs.logger_record = 1;
-        // The Analyzer's race (GT3's logger race, the solo race's devices both playing): car 0 plays track A's recording,
-        // car 1, a ghost car (the solo conductors' entry set-up flags it) with track B's car, plays track B's. Only track A's
+        // The Analyzer's race (GT3's logger race, RaceSolitaire::vf58's devices both playing): car 0 plays track A's recording,
+        // car 1, a ghost car (the solo conductors' virtual 24 flags it) with track B's car, plays track B's. Only track A's
         // car takes the record's changes.
         std::shared_ptr<ex::RaceRecord> analysed;
         if (opts_.analysis && solitaire(r.kind) && r.kind != ex::Conductor::FreeRun) {
             analysed = std::make_shared<ex::RaceRecord>(r);
             std::erase_if(analysed->changes, [](const ex::RaceChange& c) { return c.car != 0; });
             rs.entries.resize(1);
-            ex::SoloRecorders s(false);
+            ex::SoloRecorders s(false, ex::later_store(data_->behaviour()));
             const ex::RaceRecord* b = opts_.analysis_b.get();
             rs.sparks.resize(std::min<size_t>(rs.sparks.size(), 1));
             if (b && !b->entries.empty()) {
@@ -571,12 +613,17 @@ public:
             v.label = car_labels[size_t(i)];
             const std::string base = exact_base_car(db, v.label);
             if (const data::Car* dc = db.car(base)) v.model = db.model_of(*dc);
-            if (const data::ModCar* m = db.mod_car(base); m && m->electric)
-                LOG_INFO("Race (exact): %s is an electric mod car; it runs on its donor's engine (%s) until the exact core has "
-                         "the EV drive", v.label.c_str(), m->donor.c_str());
+            if (c.ev.on) LOG_INFO("Race (exact): %s is an electric mod car: the electric drive", v.label.c_str());
             v.setup = exact_setup(c);
             v.facts = exact_facts(c);
-            exact_state(c, v.setup, v.state);
+            if (size_t(i) < rs.entries.size()) { // the sound its fitted parts give (issue 541)
+                const ex::Equipment& eq = rs.entries[size_t(i)].eq;
+                using T = data::TableId;
+                const data::CarDatabase::EngineSound es =
+                    db.engine_sound(eq.part[size_t(T::Engine)], eq.part[size_t(T::Muffler)], eq.part[size_t(T::TurbineKit)]);
+                v.facts.sound_id = es.id, v.facts.sound_variant = es.variant, v.facts.sound_dir = es.dir;
+            }
+            exact_state(c, v.setup, v.state, &race_->inputs().later.moods);
             exact_telemetry(c, wear_on_, 0, v.tel);
             v.prev = v.state;
         }
@@ -590,7 +637,7 @@ public:
                  rs.start_type, p1, sim::program_name(data_->behaviour().rules), sim::program_name(data_->program()), int(tick_hz()));
     }
 
-    // The race modes with the race object's recorders (solo race): the time trial, licence test, machine test, free run.
+    // The race modes with the race object's recorders (RaceSolitaire): the time trial, licence test, machine test, free run.
     static bool solitaire(ex::Conductor k) {
         return k == ex::Conductor::TimeTrial || k == ex::Conductor::License || k == ex::Conductor::MachineTest ||
                k == ex::Conductor::FreeRun;
@@ -634,7 +681,7 @@ public:
         std::vector<Before> before(cars_.size());
         for (size_t i = 0; i < cars_.size(); ++i) {
             const ex::Car& c = race_->cars()[i];
-            before[i] = {s16(c.laps - c.lap_base), c.sector, c.finished, c.x530};
+            before[i] = {shown_laps(c), c.sector, c.finished, c.x530};
             cars_[i].prev = cars_[i].state;
         }
         if (failed_) return;
@@ -684,7 +731,7 @@ public:
         for (size_t i = 0; i < cars_.size(); ++i) {
             CarView& v = cars_[i];
             const ex::Car& c = race_->cars()[i];
-            exact_state(c, v.setup, v.state);
+            exact_state(c, v.setup, v.state, &race_->inputs().later.moods);
             exact_telemetry(c, wear_on_, v.wall, v.tel);
             v.impact = std::max(v.wall, v.car) * c.p.inv_mass.host();
         }
@@ -693,7 +740,7 @@ public:
         crossings_.clear();
         lap_done_ = false;
         const long long now_ms = (long long)(race_->flow().clock / 3);
-        // The race display's sector events of the step (12 the car's lap and sector, then 14 its time since its last
+        // The race display's sector events of the step (0x1EC520: 12 the car's lap and sector, then 14 its time since its last
         // crossing at the sector line, within the step; NTSC-J posts no 14).
         struct Sector {
             s32 lap = 0, sector = 0;
@@ -712,7 +759,7 @@ public:
             if (k < 0 || size_t(k) >= cars_.size() || k == ghost_car_) continue;
             const ex::Car& c = race_->cars()[size_t(k)];
             const Before& b = before[size_t(k)];
-            const s16 laps = s16(c.laps - c.lap_base);
+            const s16 laps = shown_laps(c);
             if (laps > b.laps && b.laps >= 1 && !b.finished) {
                 LapCrossing x;
                 x.line = true;
@@ -721,7 +768,7 @@ public:
                 x.ms = c.x530;
                 x.split_ms = (long long)c.x530 - (long long)b.x530;
                 if (k == 0) lap_done_ = true, last_lap_s_ = double(x.split_ms) / 1000.0;
-                // A licence test's line short of its end: its conductor posts the sector events with the time since
+                // A licence test's line short of its end: its conductor (0x1F0ED8) posts the sector events with the time since
                 // its lap start, which it never moves (the run's start), instead of a lap.
                 if (const std::optional<Sector>& sx = sector_of[size_t(k)]) {
                     x.sector = true;
@@ -745,7 +792,7 @@ public:
             if (c.finished && !b.finished) {
                 CarView& v = cars_[size_t(k)];
                 v.finish = double(c.x530) / 1000.0;
-                if (race_->kind() == ex::Conductor::License) { // (the test's time: its lap time event keeps it as the best lap)
+                if (ex::licence_kind(race_->kind())) { // (the test's time: its lap time event keeps it as the best lap)
                     if (c.best_lap == ex::kNoTime)
                         LOG_INFO("Race (exact): car %d (%s) ended the licence test without a time", int(k), v.label.c_str());
                     else
@@ -759,6 +806,16 @@ public:
         }
         for (const ex::PitEvent& p : race_->pit_events())
             if (p.type == 1 && p.car >= 0 && p.car < race_->size() && p.car != ghost_car_) pit_entries_.push_back(id_of(p.car));
+        // The later builds' pod race: the race's note 7 of a stop and its event of a car that missed its stops.
+        for (const ex::RaceEvent& e : race_->events()) {
+            if (e.car < 0 || e.car >= race_->size() || e.car == ghost_car_) continue;
+            if (e.type == ex::kStopsMissedEvent) {
+                pod_notes_.push_back({id_of(e.car), true});
+                LOG_INFO("Race (exact): car %d missed its stops: disqualified", int(e.car));
+            } else if (e.type == 18 && e.value == 7) {
+                pod_notes_.push_back({id_of(e.car), false});
+            }
+        }
     }
 
     // --- RaceField ---
@@ -817,28 +874,29 @@ public:
         return humans_ > 1 ? std::optional<CarFacts>(cars_[1].facts) : std::nullopt;
     }
     std::optional<CarFacts> opponent_facts(int i) const override { return opp(i).facts; }
+    std::optional<sim::EngineCondition> opponent_condition(int i) const override {
+        return exact_condition(race_->cars()[size_t(opp0_ + i)]);
+    }
     float opponent_brake(int i) const override { return race_->cars()[size_t(opp0_ + i)].brake_pedal.host(); }
     float opponent_car_impulse(int i) const override { return opp(i).car; }
     float second_brake() const override { return humans_ > 1 ? race_->cars()[1].brake_pedal.host() : 0.0f; }
     float second_wall_impulse() const override { return humans_ > 1 ? cars_[1].wall : 0.0f; }
     float second_car_impulse() const override { return humans_ > 1 ? cars_[1].car : 0.0f; }
     float second_impact() const override { return humans_ > 1 ? cars_[1].impact : 0.0f; }
-    LapInfo second_laps() const override {
-        LapInfo l;
-        if (humans_ < 2) return l;
-        const ex::Car& c = race_->cars()[1];
-        l.laps = completed(1);
-        l.started = lap_count(1) > 0;
-        l.wrong_way = (c.x535 & 1) != 0;
-        l.current = std::max(0.0, race_time() - double(c.x530) / 1000.0);
-        l.best = c.best_lap == 0x157529FF ? -1 : double(c.best_lap) / 1000.0;
-        l.race_distance = distance(1);
-        return l;
+    LapInfo second_laps() const override { return humans_ < 2 ? LapInfo{} : laps_of(1); }
+    LapInfo car_laps(int car) const override {
+        const int k = car == -1 ? 0 : car == -2 ? (humans_ > 1 ? 1 : -1) : car >= 0 && car < opponents() ? opp0_ + car : -1;
+        return k < 0 ? LapInfo{} : laps_of(k);
     }
     int second_position() const override { return humans_ > 1 ? int(race_->cars()[1].rank) : 0; }
     void set_laps(int laps) override { (void)laps; } // set at the start (ExactFieldOptions::laps)
     const std::vector<CarCrossing>& last_crossings() const override { return crossings_; }
     std::vector<int> take_pit_entries() override { return std::exchange(pit_entries_, {}); }
+    int car_message(int player) const override {
+        const size_t k = player == 2 ? 1 : 0;
+        return k < size_t(race_->size()) && (k == 0 || humans_ > 1) ? race_->cars()[k].x51c : 0;
+    }
+    std::vector<PodNote> take_pod_notes() override { return std::exchange(pod_notes_, {}); }
     bool opponent_in_pits(int i) const override {
         const u8 k = race_->cars()[size_t(opp0_ + i)].driver_kind;
         return k >= 2 && k <= 4;
@@ -886,6 +944,21 @@ public:
         const Remote* rm = remote_of(opp0_ + i);
         return rm ? rm->last_contact : -1e18;
     }
+    double last_contact_between(int by, int i) const override {
+        const auto it = touched_.find({by < 0 ? 0 : opp0_ + by, opp0_ + i});
+        return it == touched_.end() ? -1e18 : it->second;
+    }
+    double last_local_contact(int i) const override {
+        const Remote* rm = remote_of(opp0_ + i);
+        return rm ? rm->last_local : -1e18;
+    }
+    // A hit on our CPU car only another machine saw (course frame, as apply_player_impulse).
+    void apply_opponent_impulse(int i, float px, float pz, float jx, float jz) override {
+        if (!local_cpu(opp0_ + i) || !(std::isfinite(px) && std::isfinite(pz) && std::isfinite(jx) && std::isfinite(jz))) return;
+        race_->apply_impulse(opp0_ + i, ex::F(px), ex::F(-pz), ex::F(jx), ex::F(-jz));
+        CarView& v = cars_[size_t(opp0_ + i)];
+        v.car = std::max(v.car, std::hypot(jx, jz));
+    }
     double remote_observed_finish(int i) const override { return remote_of(opp0_ + i) ? opp(i).finish : -1; }
     // A hit on our car only the other machine saw (course frame: x, z; the physics frame's y is -z).
     void apply_player_impulse(float px, float pz, float jx, float jz) override {
@@ -897,6 +970,7 @@ public:
         if (Remote* rm = remote_of(opp0_ + i)) rm->ghost = on;
     }
     bool opponent_ghost(int i) const override {
+        if (local_cpu(opp0_ + i)) return race_->cars()[size_t(opp0_ + i)].finished != 0; // (a finished CPU car)
         const Remote* rm = remote_of(opp0_ + i);
         return rm && (rm->ghost || rm->claimed);
     }
@@ -921,6 +995,7 @@ public:
     net::CarEntry player_entry() const { return car_entry(race_->cars()[0], opts_.player.asm_on, opts_.player.tcs_on); }
 
     const ex::ExactRace& race() const { return *race_; }
+    const ex::ProgramData* data() const { return data_.get(); }
     const std::vector<ex::PadFrame>& frames() const { return frames_; }
     const LapSource& laps() const { return laps_; }
 
@@ -946,7 +1021,7 @@ public:
     const ex::Car& record(int i) const { return race_->cars()[size_t(i)]; }
     ex::Car& record(int i) { return race_->cars()[size_t(i)]; }
     void player_step(const sim::ControlInputs& in, double dt) { step(in, dt); }
-    // On the race's AI course: the AI drives car i on.
+    // 0x1E3C78 on the race's AI course: the AI drives car i on.
     bool drive_on(int i) {
         if (play_) return true; // (a replay has it among its changes)
         const bool ok = race_->drive_on(i);
@@ -965,7 +1040,7 @@ public:
         if (!rec_) return nullptr;
         auto r = std::make_shared<ex::RaceRecord>(*rec_);
         r->final_hash = ex::race_hash(*race_);
-        // The player's recording as the race's end closes it: a whole-run ghost plays it.
+        // The player's recording as the race's end closes it (0x17AA48): a whole-run ghost plays it.
         if (const ex::SoloRecorders* s = race_->recorders()) {
             ex::SoloRecorders done = *s;
             done.end();
@@ -999,10 +1074,12 @@ public:
         return true;
     }
     // A hit of car i that is not one of the collision step's (kind 2: the course's rigid bodies, the game's pylons): the
-    // conductor's hit rule before the next step, recorded.
+    // conductor's virtual 41 before the next step, recorded.
     void report_hit(int i, int kind) {
         if (i >= 0 && i < race_->size()) change({0, ex::RaceChange::Hit, u8(i), u32(kind), 0});
     }
+    // Car i's views (its state, setup and telemetry as the last step left them); null when there is no such car.
+    const CarView* car_view(int i) const { return i >= 0 && size_t(i) < cars_.size() ? &cars_[size_t(i)] : nullptr; }
     bool ghost(float alpha, sim::VehicleState& out, const sim::VehicleSetup** setup) const {
         if (ghost_car_ < 0) return false;
         const ex::Car& c = race_->cars()[size_t(ghost_car_)];
@@ -1019,6 +1096,7 @@ private:
         bool retired = false, ghost = false, claimed = false, have_pose = false;
         double claim = -1;           // its owner's finish time
         double last_contact = -1e18; // race time our car last touched it
+        double last_local = -1e18;   // race time any of our cars (ours, our CPU cars) last touched it
         sim::VehicleState shown;     // the pose's drawn state (the prediction, blended)
         sim::VehicleTelemetry tel;
     };
@@ -1034,7 +1112,11 @@ private:
             const Remote& rm = remote_[j];
             race_->cars()[size_t(first_remote_) + j].ghost = rm.ghost || rm.claimed || rm.retired ? 1 : 0;
         }
+        // Our CPU cars (the host's): a finished one is a ghost, as every other machine has it once its finish arrives.
+        for (int k = opp0_; online() && k < first_remote_ && k < race_->size(); ++k)
+            if (race_->cars()[size_t(k)].finished) race_->cars()[size_t(k)].ghost = 1;
     }
+    bool local_cpu(int k) const { return online() && k >= opp0_ && k < first_remote_ && k < race_->size(); }
     // After the step: a remote car is drawn as its pose shows it; our car's contacts with remote cars go to their owners.
     void online_after_step() {
         if (!online()) return;
@@ -1045,26 +1127,53 @@ private:
             v.state = rm.shown;
             v.tel = rm.tel;
         }
+        // Our cars' contacts with remote cars: our player's car's and (the host's) our CPU cars'.
         const double now = race_time();
         for (const ex::ExactRace::CarContact& c : race_->car_contacts()) {
-            const int other = c.struck == 0 ? c.striker : c.striker == 0 ? c.struck : -1;
+            const bool struck_remote = remote_of(c.struck) != nullptr;
+            const int other = struck_remote ? c.struck : c.striker, ours = struck_remote ? c.striker : c.struck;
             Remote* rm = remote_of(other);
-            if (!rm) continue;
+            if (!rm || remote_of(ours) || (ours != 0 && !local_cpu(ours))) continue;
             // The impulse on the remote car, in the course frame (x, z = -y).
             const float sign = c.struck == other ? 1.0f : -1.0f;
-            remote_hits_.push_back({other - opp0_, c.x, -c.y, c.jx * sign, -c.jy * sign});
-            rm->last_contact = now;
+            remote_hits_.push_back({other - opp0_, ours == 0 ? -1 : ours - opp0_, c.x, -c.y, c.jx * sign, -c.jy * sign});
+            if (ours == 0) rm->last_contact = now;
+            rm->last_local = now;
+            touched_[{ours, other}] = now;
         }
     }
     const CarView& opp(int i) const { return cars_.at(size_t(opp0_ + i)); }
     int id_of(int k) const { return k == 0 ? -1 : k == 1 && humans_ > 1 ? -2 : k == ghost_car_ ? -3 : k - opp0_; }
-    int lap_count(int k) const {
-        const ex::Car& c = race_->cars()[size_t(k)];
-        return std::max(0, int(c.laps) - int(c.lap_base));
+    // Car c's laps as the screen counts them: its laps less the lap base. A point-to-point section (ours) runs one lap: its
+    // start line crossings count for the ranking only (lap 1 until the car finishes, 2 after).
+    s16 shown_laps(const ex::Car& c) const {
+        if (race_->flow_inputs().section) return s16(c.finished != 0 ? 2 : 1);
+        return s16(c.laps - c.lap_base);
     }
+    int lap_count(int k) const { return std::max(0, int(shown_laps(race_->cars()[size_t(k)]))); }
     int completed(int k) const { return std::max(0, lap_count(k) - 1); }
+    // Car k's laps: the lap clock since its last line crossing (lap 1: since GO), its own best (car + 0x16C4) and its race
+    // entry's best and lap sum (entry + 0x11F0, + 0x220).
+    LapInfo laps_of(int k) const {
+        LapInfo l;
+        const ex::Car& c = race_->cars()[size_t(k)];
+        l.laps = completed(k);
+        l.started = lap_count(k) > 0;
+        l.wrong_way = (c.x535 & 1) != 0;
+        l.current = std::max(0.0, race_time() - double(c.x530) / 1000.0);
+        l.best = c.best_lap == ex::kNoTime ? -1 : double(c.best_lap) / 1000.0;
+        l.race_distance = distance(k);
+        l.finished = c.finished != 0;
+        const std::vector<ex::EntryRecords>& rec = race_->flow().entries;
+        if (size_t(k) < rec.size()) {
+            l.entry_best = rec[size_t(k)].best_lap == ex::kNoTime ? -1 : double(rec[size_t(k)].best_lap) / 1000.0;
+            l.entry_total = double(rec[size_t(k)].laps.total) / 1000.0;
+        }
+        return l;
+    }
     double distance(int k) const {
         const ex::Car& c = race_->cars()[size_t(k)];
+        if (race_->flow_inputs().section) return double(ex::section_distance(c, course_->query->lap_length()).host());
         return double(completed(k)) * double(course_->query->lap_length().host()) + double(c.f3e4.host());
     }
     int sectors() const { return course_->query->sectors(); }
@@ -1081,6 +1190,7 @@ private:
     std::vector<std::string> labels_;
     std::vector<CarCrossing> crossings_;
     std::vector<int> pit_entries_;
+    std::vector<PodNote> pod_notes_; // the later builds' pod race: stops noted, cars disqualified
     int humans_ = 1, contacts_ = 0;
     int opp0_ = 1, ghost_car_ = -1; // the first opponent's car; the ghost car (-1 none)
     // The free run's recorders: the visit's (ExactFieldOptions::free_run), else the field's own (a replay's: its record's).
@@ -1099,6 +1209,7 @@ private:
     int first_remote_ = 1 << 20; // the first remote car's index
     std::vector<Remote> remote_;
     std::vector<RemoteHit> remote_hits_;
+    std::map<std::pair<int, int>, double> touched_; // (our car, remote car) -> race time of their last contact
     ex::RaceSetup rs_; // the race's setup (the shadows' from it)
     bool lap_done_ = false;
     double last_lap_s_ = -1;
@@ -1158,6 +1269,36 @@ std::unique_ptr<RaceField> make_exact_field(const RaceTrack&, const data::CarDat
     auto f = std::make_unique<ExactField>(cfg);
     if (!f->build(db, error)) return nullptr;
     return f;
+}
+
+void apply_wear_x(sim::exact::RaceConfig& rules, int wear_x, const data::CarDatabase& db) {
+    if (rules[0x2C] == 0) { // no wear: take the standard curve (physics §8.1) from an event that has one.
+        const data::Event* donor = nullptr;
+        for (const data::Event& e : db.events()) {
+            if (e.bytes.size() < 0x1F8 || e.bytes[0x1BD] == 0) continue;
+            if (e.label[0] == 'E') {
+                donor = &e;
+                break;
+            }
+            if (!donor) donor = &e;
+        }
+        if (!donor) {
+            LOG_WARN("Race (exact): tyre wear x%d: no donor event with a wear curve; wear stays off", wear_x);
+            return;
+        }
+        const sim::exact::RaceConfig src = sim::exact::race_config(donor->bytes);
+        for (u32 i = 0x2C; i <= 0x34; ++i) rules[i] = src[i];
+    }
+    // Compress the curve to 1/wear_x of its wear units: the four thresholds divide by wear_x rounding up (the clamps
+    // keep the order wear_params requires: knee1 >= 1 and knee1 < knee2 < max); losses and worn never change.
+    const auto ceil_div = [](int a, int x) { return (a + x - 1) / x; };
+    int knee1 = std::max(1, ceil_div(rules[0x31], wear_x));
+    int knee2 = std::max(knee1 + 1, ceil_div(rules[0x33], wear_x));
+    int maxb = std::min(255, std::max(knee2 + 1, ceil_div(rules[0x2C], wear_x)));
+    knee2 = std::min(knee2, maxb - 1);
+    knee1 = std::min(knee1, knee2 - 1);
+    rules[0x31] = u8(knee1), rules[0x33] = u8(knee2), rules[0x2C] = u8(maxb);
+    rules[0x2F] = u8(ceil_div(rules[0x2F], wear_x)); // fresh; 0 stays 0
 }
 
 std::vector<std::vector<ex::SparkPoint>> exact_spark_points(
@@ -1227,6 +1368,31 @@ bool exact_exit_finish(RaceField& f, bool top_speed_test) {
 bool exact_ghost(const RaceField& f, float alpha, sim::VehicleState& state, const sim::VehicleSetup** setup) {
     const auto* e = dynamic_cast<const ExactField*>(&f);
     return e && e->ghost(alpha, state, setup);
+}
+
+bool exact_car_display(const RaceField& f, int car, float alpha, CarDisplay& out) {
+    const auto* e = dynamic_cast<const ExactField*>(&f);
+    const auto* v = e ? e->car_view(car) : nullptr;
+    if (!v || size_t(car) >= e->race().cars().size()) return false;
+    const ex::Car& c = e->race().cars()[size_t(car)];
+    const sim::VehicleState s = interpolate(v->prev, v->state, alpha);
+    out = CarDisplay{};
+    out.speed_kmh = s.speed_kmh, out.rpm = s.engine_rpm, out.gear = s.gear;
+    out.rev_limit_rpm = v->setup.rev_limit_rpm;
+    out.shift_rpm = v->setup.upshift_rpm > 0 ? v->setup.upshift_rpm : v->setup.rev_limit_rpm - 500;
+    // The car's steering byte (percent of full lock, left positive) and pedals, as the replay's monitors read them.
+    out.steer = -float(c.steer_pct) / 100.0f, out.throttle = c.throttle_pedal.host(), out.brake = c.brake_pedal.host();
+    // The store monitor's (0x1DA790: drive layout 7; 0x1DA7C0: the store over its capacity; 0x1DA7E0: the flow display's
+    // byte at 0 or above).
+    if (e->data() && c.p.d.layout == 7 && !sim::gt3_program(c.behaviour.rule(ex::Rule::HybridStep))) {
+        const ex::Hybrid hy = ex::hybrid_settings(*e->data());
+        if (hy.capacity.host() > 0) {
+            out.hybrid = true;
+            out.hybrid_level = ex::hybrid_store(c).host() / hy.capacity.host();
+            out.hybrid_charging = s8(c.later.special[5]) >= 0;
+        }
+    }
+    return true;
 }
 
 std::optional<bool> exact_playback_matches(const RaceField& f) {

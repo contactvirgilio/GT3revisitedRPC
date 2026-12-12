@@ -1,8 +1,10 @@
 #include "input/input_manager.h"
+#include "input/extra_controls.h"
 
 #include "base/config.h"
 #include "base/log.h"
 #include "platform/device_tilt.h"
+#include "platform/render_scale.h"
 
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_init.h>
@@ -11,11 +13,13 @@
 #include <SDL3/SDL_mouse.h>
 #include <SDL3/SDL_sensor.h>
 #include <SDL3/SDL_timer.h>
+#include <SDL3/SDL_video.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <utility>
 
 namespace gt3r {
@@ -35,7 +39,19 @@ std::string section_name(int player, const char* suffix = "") {
 // An analog source bound to a button presses it past kPressThreshold (a light touch of a stick or a
 // trigger doesn't), a pedal on the race pad past kRacePedalPress: past its rest's noise, not the
 // first 12 % of its travel (the pressure only counts while pressed; issue 134).
+// A controller's trigger on the race's accelerator or brake (Cross, Square) is a pedal too: the
+// default layouts bind them without `pedal` (a trigger already reads 0..1), and the menus' 12 %
+// left light throttle and trail braking dead, then jumped to 12 %. Other race buttons on a
+// trigger (a shift) keep kPressThreshold: a brush doesn't press them.
 constexpr float kPressThreshold = 0.12f, kRacePedalPress = 0.02f;
+
+bool race_pedal(const Binding& b) {
+    if (b.options.pedal) return true;
+    const bool trigger = b.source.kind == InputSource::Kind::PadAxis &&
+                         (b.source.code == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || b.source.code == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+    return trigger && b.target.kind == PadTarget::Kind::Button &&
+           (b.target.button == PadButton::Cross || b.target.button == PadButton::Square);
+}
 
 float parse_range(const std::optional<std::string>& v, float fallback, float lo, float hi) {
     if (!v) return fallback;
@@ -72,7 +88,9 @@ std::string initial_race_layout(const IniDocument& cfg, const std::string& sec, 
 
 // The pad's layout, keyboard included: any_device_pad() reads every controller and the keyboard with it.
 const Profile& pad_layout(bool vr_pad = false) {
-    static const Profile prof = make_preset(pad_preset()), vr = make_preset("quest");
+    static Profile prof, vr;
+    static std::optional<unsigned> made; // (the extra controls' defaults they hold: extra_controls_generation)
+    if (made != extra_controls_generation()) made = extra_controls_generation(), prof = make_preset(pad_preset()), vr = make_preset("quest");
     return vr_pad ? vr : prof;
 }
 
@@ -143,6 +161,17 @@ void InputManager::load(const IniDocument& cfg) {
         p.wheel_steering_curve = parse_curve(cfg.get(sec, "wheel_steering_curve"));
         p.steering_deadzone = parse_deadzone(cfg.get(sec, "steering_deadzone"), kStickDeadzone);
         p.wheel_steering_deadzone = parse_deadzone(cfg.get(sec, "wheel_steering_deadzone"), 0.0f);
+        p.clutch_engaged = parse_range(cfg.get(sec, "clutch_engaged"), 0.0f, 0.0f, 1.0f - kClutchGapMin);
+        p.clutch_grip = std::max(parse_range(cfg.get(sec, "clutch_grip"), 1.0f, kClutchGapMin, 1.0f), p.clutch_engaged + kClutchGapMin);
+        const std::string mouse = to_lower(cfg.get(sec, "mouse_steering").value_or("off"));
+        p.mouse_steering = mouse == "pedals" ? MouseSteering::Pedals
+                           : mouse == "steer" || mouse == "on" ? MouseSteering::Steer
+                                                               : MouseSteering::Off;
+        p.mouse_width = 0.5f;
+        if (auto w = cfg.get(sec, "mouse_steering_width")) {
+            const float v = std::strtof(w->c_str(), nullptr);
+            if (v > 0.0f) p.mouse_width = std::clamp(v, kMouseWidthMin, kMouseWidthMax);
+        }
     }
     set_background(to_lower(cfg.get("input", "background").value_or("off")) == "on");
     xbox_rawinput_ = xbox_rawinput(cfg);
@@ -168,6 +197,12 @@ void InputManager::save(IniDocument& cfg) const {
         cfg.set(sec, "wheel_steering_curve", format_hundredths(p.wheel_steering_curve));
         cfg.set(sec, "steering_deadzone", format_hundredths(p.steering_deadzone));
         cfg.set(sec, "wheel_steering_deadzone", format_hundredths(p.wheel_steering_deadzone));
+        cfg.set(sec, "clutch_engaged", format_hundredths(p.clutch_engaged));
+        cfg.set(sec, "clutch_grip", format_hundredths(p.clutch_grip));
+        cfg.set(sec, "mouse_steering", p.mouse_steering == MouseSteering::Pedals  ? "pedals"
+                                       : p.mouse_steering == MouseSteering::Steer ? "steer"
+                                                                                   : "off");
+        cfg.set(sec, "mouse_steering_width", format_hundredths(p.mouse_width));
         cfg.set(sec, "race", p.bindings.race_layout);
         p.bindings.save(cfg, sec);
         p.actions.save(cfg, sec);
@@ -198,6 +233,54 @@ void InputManager::refresh(Player& p) {
     p.race = p.race_reads_menu ? Profile{} : p.bindings.combined(p.kind, true);
     p.ramp_values.clear(); // other bindings: their ramps start at rest
     p.race_ramps.clear();
+    // Mouse steering: its own small race set, merged into the race pad (evaluate). The width is
+    // the saturation: the cursor that far from the middle (of half the window) is full lock.
+    p.mouse = Profile{"mouse", {}};
+    p.mouse_ramps.clear();
+    if (p.mouse_steering != MouseSteering::Off) {
+        char width[16];
+        std::snprintf(width, sizeof(width), "%.2f", double(p.mouse_width));
+        p.mouse.add("LX", std::string("mouse.x saturation=") + width);
+        if (p.mouse_steering == MouseSteering::Pedals) {
+            p.mouse.add("Cross", "mouse.left ramp=0.12");
+            p.mouse.add("Square", "mouse.right ramp=0.08");
+        }
+    }
+}
+
+void InputManager::set_mouse_steering(int player, MouseSteering m) {
+    players_[player].mouse_steering = m;
+    refresh(players_[player]);
+}
+
+void InputManager::set_mouse_steering_width(int player, float width) {
+    players_[player].mouse_width = std::clamp(std::round(width * 100.0f) / 100.0f, kMouseWidthMin, kMouseWidthMax);
+    refresh(players_[player]);
+}
+
+bool InputManager::any_mouse_steering() const {
+    return std::any_of(players_.begin(), players_.end(),
+                       [](const Player& p) { return p.mouse_steering != MouseSteering::Off; });
+}
+
+void InputManager::update_mouse() {
+    mouse_axis_[0] = mouse_axis_[1] = std::nullopt;
+    if (platform::is_mobile()) return; // a finger's SDL mouse is not a mouse
+    SDL_Window* w = SDL_GetKeyboardFocus();
+    if (!w) return; // another app in front: the mouse is the other app's
+    int ww = 0, wh = 0;
+    if (!SDL_GetWindowSize(w, &ww, &wh) || ww <= 0 || wh <= 0) return;
+    float x = 0, y = 0;
+    if (SDL_GetMouseFocus() == w) {
+        SDL_GetMouseState(&x, &y);
+    } else { // a window, and the cursor outside it: where it is from the window's corner
+        int wx = 0, wy = 0;
+        SDL_GetWindowPosition(w, &wx, &wy);
+        SDL_GetGlobalMouseState(&x, &y);
+        x -= float(wx), y -= float(wy);
+    }
+    mouse_axis_[0] = std::clamp((x - ww * 0.5f) / (ww * 0.5f), -1.0f, 1.0f);
+    mouse_axis_[1] = std::clamp((y - wh * 0.5f) / (wh * 0.5f), -1.0f, 1.0f);
 }
 
 bool InputManager::has_custom(int player, bool race) const {
@@ -300,7 +383,12 @@ void InputManager::add_device(SDL_JoystickID id) {
     d.dualsense = d.gamepad && SDL_GetGamepadType(d.gamepad) == SDL_GAMEPAD_TYPE_PS5;
     if (const char* serial = SDL_GetJoystickSerial(d.joystick)) d.serial = serial;
     if (const char* path = SDL_GetJoystickPath(d.joystick)) d.path = path;
-    LOG_INFO("Input device connected: %s (%s)", d.name.c_str(), d.gamepad ? "gamepad" : "joystick");
+    Uint16 bus = 0; // (the GUID's first two bytes: SDL_hardware_bus)
+    const SDL_GUID guid = SDL_GetJoystickGUID(d.joystick);
+    std::memcpy(&bus, guid.data, sizeof(bus));
+    LOG_INFO("Input device connected: %s (%s, %s, %04x:%04x, driver %c)", d.name.c_str(), d.gamepad ? "gamepad" : "joystick",
+             bus == 0x03 ? "USB" : bus == 0x05 ? "Bluetooth" : "other", SDL_GetJoystickVendor(d.joystick),
+             SDL_GetJoystickProduct(d.joystick), guid.data[14] >= 0x20 && guid.data[14] < 0x7f ? char(guid.data[14]) : '-');
     devices_.push_back(std::move(d));
 }
 
@@ -340,15 +428,22 @@ void InputManager::assign_devices() {
                 const std::vector<bool> reserved = reserved_devices(ids_now, others);
                 std::vector<SDL_JoystickID> ids; // the devices no other player has
                 std::vector<AutoRank> ranks;
+                const int had = p.auto_device.empty() ? -1 : find_device_tag(ids_now, p.auto_device);
+                int own = -1; // the same in `ids`
                 for (size_t k = 0; k < devices_.size(); ++k) {
                     const Device& d = devices_[k];
                     if (is_taken(d.id) || reserved[k]) continue;
+                    if (int(k) == had) own = int(ids.size());
                     ids.push_back(d.id);
                     ranks.push_back(d.listed_wheel ? AutoRank::Wheel : d.wheel ? AutoRank::LikelyWheel
                                     : d.vr_pad     ? AutoRank::VrControllers
                                     : d.gamepad    ? AutoRank::Gamepad : AutoRank::Other);
                 }
-                if (int at = pick_auto_device(ranks); at >= 0) p.device = ids[size_t(at)];
+                if (int at = pick_auto_device(ranks, own); at >= 0) {
+                    p.device = ids[size_t(at)];
+                    // (one standing in for a device that dropped out isn't remembered)
+                    if (had >= 0 || p.auto_device.empty()) p.auto_device = tag_of(p.device);
+                }
             } else if (!keyboard_only(i)) {
                 for (const Device& d : devices_)
                     if (!is_taken(d.id) && contains_ci(d.name, p.device_filter)) {
@@ -379,6 +474,7 @@ bool InputManager::keyboard_fallback(int player) const {
 
 void InputManager::set_device_filter(int player, std::string filter) {
     players_[player].device_filter = filter.empty() ? "auto" : std::move(filter);
+    players_[player].auto_device.clear();
     assign_devices();
 }
 
@@ -447,6 +543,23 @@ void InputManager::set_steering_deadzone(int player, float deadzone) {
     (wheel_steering(p) ? p.wheel_steering_deadzone : p.steering_deadzone) = deadzone;
 }
 
+void InputManager::set_clutch_engaged(int player, float v) {
+    Player& p = players_[player];
+    p.clutch_engaged = std::clamp(std::round(v * 100.0f) / 100.0f, 0.0f, 1.0f - kClutchGapMin);
+    p.clutch_grip = std::max(p.clutch_grip, p.clutch_engaged + kClutchGapMin); // (pushed along)
+}
+
+void InputManager::set_clutch_grip(int player, float v) {
+    Player& p = players_[player];
+    p.clutch_grip = std::clamp(std::round(v * 100.0f) / 100.0f, kClutchGapMin, 1.0f);
+    p.clutch_engaged = std::min(p.clutch_engaged, p.clutch_grip - kClutchGapMin);
+}
+
+float InputManager::clutch_travel(float pressed, float engaged, float grip) {
+    const float gap = std::max(grip - engaged, kClutchGapMin);
+    return std::clamp((pressed - engaged) / gap, 0.0f, 1.0f);
+}
+
 void InputManager::set_steering_curve(int player, float curve) {
     Player& p = players_[player];
     curve = std::clamp(std::round(curve * 100.0f) / 100.0f, kSteeringCurveMin, kSteeringCurveMax);
@@ -483,6 +596,7 @@ std::string InputManager::describe(int player, const InputSource& src) const {
         break;
     }
     case InputSource::Kind::JoyAxis: return prefix + "Axis " + std::to_string(own.code) + half;
+    case InputSource::Kind::MouseAxis: return std::string(own.code == 1 ? "Mouse Y" : "Mouse X") + half;
     case InputSource::Kind::JoyButton: return prefix + "Button " + std::to_string(own.code);
     case InputSource::Kind::PadButton:
         if (!d || !d->gamepad) break;
@@ -503,7 +617,26 @@ std::string InputManager::describe(int player, const InputSource& src) const {
     return prefix + own.to_string();
 }
 
+SDL_Gamepad* InputManager::gamepad(int player) const {
+    const Device* d = find_device(players_[player].device);
+    return d ? d->gamepad : nullptr;
+}
+
 void InputManager::handle_event(const SDL_Event& e) {
+    switch (e.type) { // last_input_was_key
+    case SDL_EVENT_KEY_DOWN: // not a phone's or remote's system keys (Back, volume, media)
+        if (!e.key.repeat && (e.key.scancode < SDL_SCANCODE_MUTE ||
+                              (e.key.scancode > SDL_SCANCODE_VOLUMEDOWN && e.key.scancode < SDL_SCANCODE_MODE)))
+            last_input_key_ = true;
+        break;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+    case SDL_EVENT_JOYSTICK_HAT_MOTION: last_input_key_ = false; break;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+        if (std::abs(int(e.gaxis.value)) > 16000) last_input_key_ = false;
+        break;
+    default: break;
+    }
     switch (e.type) {
     case SDL_EVENT_JOYSTICK_ADDED:
         add_device(e.jdevice.which);
@@ -620,6 +753,11 @@ void InputManager::update_chord_capture() {
 void InputManager::evaluate_actions(Player& p, bool keyboard) {
     const Device* dev = find_device(p.device);
     p.actions_held = p.actions_pressed = 0;
+    // A taken input comes back once let go (or gone: its device, or the keyboard, switched off).
+    std::erase_if(p.chord_taken, [&](const InputSource& s) {
+        std::optional<float> v = read_source(p, dev, keyboard, s);
+        return !v || chord_input_released(s, *v);
+    });
     for (size_t a = 0; a < kPadActionCount; ++a) {
         const std::vector<Chord>& chords = p.actions.chords[a];
         std::vector<bool>& was = p.chord_down[a];
@@ -633,8 +771,18 @@ void InputManager::evaluate_actions(Player& p, bool keyboard) {
             if (down) p.actions_held = u8(p.actions_held | (1u << a));
             if (down && !was[c]) p.actions_pressed = u8(p.actions_pressed | (1u << a));
             was[c] = down;
+            if (down)
+                for (const InputSource& s : chords[c].inputs)
+                    if (std::find(p.chord_taken.begin(), p.chord_taken.end(), s) == p.chord_taken.end())
+                        p.chord_taken.push_back(s);
         }
     }
+}
+
+bool InputManager::chord_takes(const Player& p, const InputSource& source) const {
+    for (const InputSource& s : p.chord_taken)
+        if (same_physical_input(source, s)) return true;
+    return false;
 }
 
 std::string InputManager::describe(int player, const Chord& c) const {
@@ -695,7 +843,7 @@ void InputManager::update_tilt(Player& p, const Device* dev, double dt) {
 std::optional<float> InputManager::read_source(const Player& p, const Device* dev, bool keyboard,
                                                const InputSource& src) const {
     if (!src.device.empty() && src.kind != InputSource::Kind::Key && src.kind != InputSource::Kind::Mouse &&
-        src.kind != InputSource::Kind::Tilt) {
+        src.kind != InputSource::Kind::Tilt && src.kind != InputSource::Kind::MouseAxis) {
         dev = find_tagged(src.device, p.device); // another device than the Controller; not connected: nothing
         if (!dev) return std::nullopt;
     }
@@ -727,6 +875,7 @@ std::optional<float> InputManager::read_source(const Player& p, const Device* de
         if (!dev || src.code >= SDL_GetNumJoystickHats(dev->joystick)) return std::nullopt;
         return (SDL_GetJoystickHat(dev->joystick, src.code) & src.hat_dir) ? 1.0f : 0.0f;
     case InputSource::Kind::Tilt: return p.tilt;
+    case InputSource::Kind::MouseAxis: return mouse_axis_[src.code == 1 ? 1 : 0];
     }
     return std::nullopt;
 }
@@ -762,6 +911,13 @@ void InputManager::evaluate(Player& p, double dt) {
     update_tilt(p, dev, dt);
     evaluate_profile(p, dev, keyboard, p.menu, p.ramp_values, p.state, dt);
     evaluate_profile(p, dev, keyboard, p.race_reads_menu ? p.menu : p.race, p.race_ramps, p.race_state, dt, true);
+    if (!p.mouse.bindings.empty()) { // mouse steering: the stronger steer, gas and brake win
+        static const Player none{}; // (its mouse only: no overlay)
+        PadState mouse;
+        evaluate_profile(none, nullptr, true, p.mouse, p.mouse_ramps, mouse, dt, true);
+        mouse.connected = false;
+        p.race_state = merge_pads({p.race_state, mouse});
+    }
     // The steering curve: the race's steering only (the menus read the stick as it is).
     if (p.steering_curve != 1.0f || p.wheel_steering_curve != 1.0f)
         if (const float c = steering_curve(p); c != 1.0f)
@@ -788,6 +944,10 @@ void InputManager::evaluate_profile(const Player& p, const Device* dev, bool key
     float button_val[kPadButtonCount] = {};
     bool button_digital[kPadButtonCount] = {};
     float axis_val[kPadAxisCount] = {};
+    u8 extra = 0; // the app's own controls (input/extra_controls.h)
+    u8 gears = 0; // an H-pattern shifter's gates (PadState::gears)
+    float clutch = 0.0f; // the clutch pedal (PadState::clutch)
+    bool has_clutch = false;
     if (ramps.size() != prof.bindings.size()) ramps.assign(prof.bindings.size(), 0.0f);
     const float steer_deadzone = race ? steering_deadzone(p) : 0.0f;
 
@@ -797,7 +957,10 @@ void InputManager::evaluate_profile(const Player& p, const Device* dev, bool key
         // A source that isn't there is left out, not read as 0: `pedal` and `invert` would
         // turn that 0 into a press (the wheel preset with no wheel held Cross and Square).
         std::optional<float> read = read_source(p, dev, keyboard, b.source);
-        if (!read || (o.pedal && idle_centred(p, dev, b.source))) {
+        // A clutch bound where it can be read (its device connected, a pedal not yet moved included): the race works the clutch
+        // from it.
+        if (read && b.target.kind == PadTarget::Kind::Clutch) has_clutch = true;
+        if (!read || (o.pedal && idle_centred(p, dev, b.source)) || chord_takes(p, b.source)) {
             ramps[bi] = 0.0f;
             continue;
         }
@@ -810,7 +973,8 @@ void InputManager::evaluate_profile(const Player& p, const Device* dev, bool key
             else if (b.source.half == InputSource::Half::Negative) v = std::max(-v, 0.0f);
             // Radial shaping on magnitude, sign preserved.
             const bool steer = race && b.target.kind == PadTarget::Kind::Axis && b.target.axis == PadAxis::LX &&
-                               b.source.kind != InputSource::Kind::Tilt && !o.pedal;
+                               b.source.kind != InputSource::Kind::Tilt &&
+                               b.source.kind != InputSource::Kind::MouseAxis && !o.pedal;
             const float deadzone = steer ? steer_deadzone : o.deadzone;
             float m = std::fabs(v);
             float range = std::max(o.saturation - deadzone, 1e-4f);
@@ -824,18 +988,26 @@ void InputManager::evaluate_profile(const Player& p, const Device* dev, bool key
 
         if (o.ramp > 0.0f) {
             float& cur = ramps[bi];
-            float rate = static_cast<float>(dt) / o.ramp;
+            float rate = static_cast<float>(std::max(dt, 0.0)) / o.ramp; // (a step back would press a released key)
             cur = v > cur ? std::min(v, cur + rate) : std::max(v, cur - rate * 2.0f); // release faster
             v = cur;
         }
 
-        if (b.target.kind == PadTarget::Kind::Button) {
+        if (b.target.kind == PadTarget::Kind::Extra) {
+            const float thr = o.threshold > 0.0f ? o.threshold : !b.source.is_analog() ? 0.0f : race && race_pedal(b) ? kRacePedalPress : kPressThreshold;
+            if (std::clamp(v, 0.0f, 1.0f) > thr && b.target.extra < 8) extra = u8(extra | (1u << b.target.extra));
+        } else if (b.target.kind == PadTarget::Kind::Gear) {
+            const float thr = o.threshold > 0.0f ? o.threshold : !b.source.is_analog() ? 0.0f : kPressThreshold;
+            if (std::clamp(v, 0.0f, 1.0f) > thr && b.target.gear < kGearSlotCount) gears = u8(gears | (1u << b.target.gear));
+        } else if (b.target.kind == PadTarget::Kind::Clutch) {
+            clutch = std::max(clutch, std::clamp(v, 0.0f, 1.0f));
+        } else if (b.target.kind == PadTarget::Kind::Button) {
             size_t i = static_cast<size_t>(b.target.button);
             float bv = std::clamp(v, 0.0f, 1.0f);
             button_val[i] = std::max(button_val[i], bv);
             float thr = o.threshold > 0.0f   ? o.threshold
                         : !b.source.is_analog() ? 0.0f
-                        : race && o.pedal       ? kRacePedalPress
+                        : race && race_pedal(b) ? kRacePedalPress
                                                 : kPressThreshold;
             if (bv > thr && (b.source.is_analog() || o.ramp > 0.0f || bv >= 1.0f)) button_digital[i] = true;
         } else if (b.target.kind == PadTarget::Kind::Axis) {
@@ -856,6 +1028,11 @@ void InputManager::evaluate_profile(const Player& p, const Device* dev, bool key
     }
 
     s.connected = dev != nullptr || p.keyboard || p.overlay.connected;
+    s.extra = u8(extra | (p.overlay.connected ? p.overlay.extra : 0)); // (the on-screen controls' extra button)
+    s.gears = gears;
+    if (race) clutch = clutch_travel(clutch, p.clutch_engaged, p.clutch_grip); // (the menus read the pedal as it is)
+    s.clutch = u8(std::lround(clutch * 255.0f));
+    s.has_clutch = has_clutch;
     s.buttons = 0;
     for (size_t i = 0; i < kPadButtonCount; ++i) {
         bool pressed = button_digital[i];
@@ -897,10 +1074,15 @@ void InputManager::update(double dt) {
         if (captured_) capturing_ = false;
     }
     note_moved_axes();
+    update_mouse();
     for (Player& p : players_) {
+        if (capturing_) { // the capture takes every input
+            p.actions_held = p.actions_pressed = 0;
+            p.chord_taken.clear();
+        } else {
+            evaluate_actions(p, keyboard_active(int(&p - players_.data()))); // first: the inputs it takes
+        }
         evaluate(p, dt);
-        if (capturing_) p.actions_held = p.actions_pressed = 0; // the capture takes every input
-        else evaluate_actions(p, keyboard_active(int(&p - players_.data())));
     }
     evaluate_any_device(dt);
     {
@@ -1019,10 +1201,10 @@ bool menus_drivable(const Profile& menu, bool pad, bool joystick, bool keys) {
     return confirm && move;
 }
 
-int pick_auto_device(const std::vector<AutoRank>& devices) {
+int pick_auto_device(const std::vector<AutoRank>& devices, int own) {
     for (AutoRank rank : {AutoRank::Wheel, AutoRank::LikelyWheel, AutoRank::Gamepad, AutoRank::VrControllers, AutoRank::Other})
         if (auto it = std::find(devices.begin(), devices.end(), rank); it != devices.end())
-            return int(it - devices.begin());
+            return own >= 0 && devices[size_t(own)] == rank ? own : int(it - devices.begin());
     return -1;
 }
 
@@ -1031,6 +1213,10 @@ PadState merge_pads(const std::vector<PadState>& pads) {
     for (const PadState& p : pads) {
         out.connected |= p.connected;
         out.buttons |= p.buttons;
+        out.extra |= p.extra;
+        out.gears |= p.gears;
+        out.clutch = std::max(out.clutch, p.clutch);
+        out.has_clutch |= p.has_clutch;
         for (size_t i = 0; i < kPadButtonCount; ++i) out.pressure[i] = std::max(out.pressure[i], p.pressure[i]);
         for (size_t i = 0; i < kPadAxisCount; ++i) {
             const PadAxis a = static_cast<PadAxis>(i);

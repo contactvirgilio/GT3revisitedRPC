@@ -147,8 +147,8 @@ Measured with a scratch program over the engine's constants: gold ends at frame
 | Frame | What happens |
 |---|---|
 | 0 | the fail jingle (§M2) |
-| 60 .. 90 | a (160, 160, 255) wash rising to about 50 % alpha |
-| 90 .. 121 | the text in (160, 192, 64), two copies 30 units above and below y 224 that merge (offset floor((1 - t) x 30)), alpha reaching full half-way |
+| 60 .. 90 | a (160, 160, 255) wash taken off the picture, rising to half strength |
+| 90 .. 121 | the text in (160, 192, 64), two copies 30 units above and below y 224 that merge (offset floor((1 - t) x 30)), fading in |
 | 90 .. 150 | TIME EXPIRED only: the time fades in at (320, 140) |
 | 121 .. 421 | hold |
 | 421 .. 469 | 48 more frames; the license presentation cannot be skipped |
@@ -157,7 +157,9 @@ The text comes from `text/realtime.dat`: `RACEDISPLAY_ExamTimeOver` ("TIME
 EXPIRED", with the judged time) for a run slower than bronze, and
 `RACEDISPLAY_ExamFail` ("FAIL", no time line) for a run that left the course or
 hit hard (`race::license_outcome`; tests `race_license_outcome`,
-`exact_game_licence_over_the_times`). The wash rises to half alpha and stays there.
+`exact_game_licence_over_the_times`). The wash is subtracted from the picture rather than mixed into it: half the
+colour, (80, 80, 127), comes off every pixel, so the blacks go black and what is left takes a dark
+green-yellow cast, the blue going first. It covers the HUD too, rises over 30 frames and stays.
 
 A time-trial FAIL (§B7) uses the same wash and text (`RACEDISPLAY_TimeTrialFail`)
 with no time line, then 240 frames that Circle or Cross can skip: from frame 421 to 661.
@@ -197,7 +199,8 @@ recorded frame, where its replay ends (`DemoReplay::run_out`, test
 (`start_preview`); after a run left with the pause window's EXIT, and after
 DEMONSTRATION, it shows the demonstration again (§A8). It is seen as the race
 behind the other quick menus is (§C5): from the driver's camera, with the start
-shot over a standing start's hold.
+shot over a standing start's hold. Like the race, it renders the car's
+reflection map around the car every frame, from the first frame on.
 The box is silent, like the race behind every quick menu: only the menu's music
 and sounds play. What the other quick menus draw behind them is in §C5.
 
@@ -619,13 +622,13 @@ machine test, replays or the attract demo.
 
 A race launched from the menus (or online) first shows the loading picture
 (`RaceScreen::render_loading`; the menu side is `menus.md` §6): the menu's last
-frame with the transition the menu left with still running on it, in the centered
-4:3 rectangle over black. It is drawn on every frame, the set-up and then the
+frame with the transition the menu left with still running on it, covered with
+black (`menus.md` §6), in the centered 4:3 rectangle over black. It is drawn on every frame, the set-up and then the
 course and cars being loaded on later frames, so the picture is on screen before
 each blocking part. A load that blocks drawing is caught up afterwards: the
 transition advances by the frames the load took, at most 600 at once (test
 `race_loading_picture_frames`). When no menu frame was handed over, the picture
-is a fade-out over black. The race then appears as a cut.
+is black, with the "still loading" square. The race then appears as a cut.
 
 **A race that cannot be built** (ours). When a race launched from the menus or
 online cannot be set up (no program the race can run on, a run that cannot be
@@ -644,7 +647,8 @@ presentation over, or EXIT in the pause window), and again at the end of every
 replay that goes back to a quick menu (its end, or its pause's EXIT): the
 automatic replay (§C4) and the menu's REPLAY. The last frame stays up for 10
 frames with nothing simulated. Then a very dark gray wash (12.8 / 255, the
-game's 0.1) covers it, its alpha after n frames being 1 - 0.5^n, for 8 frames.
+game's 0.1) covers it, its alpha after n frames being 1 - 0.5^n, for 7 frames,
+and the 8th, the last one shown, is black.
 Then what follows cuts in: after a live run the steps of §C4, after a replay the
 quick menu (`update_drive`, `begin_exit_transition`, `exit_transition_`,
 `kExitHold` / `kExitWash`; the wash is the menus' delayed fade-out,
@@ -1233,6 +1237,17 @@ whatever the items say. Each part is drawn only while its item is on:
   in proportion to the input, brake red (240, 0, 0) and accel green
   (73, 204, 43), with the gauge art on top.
 
+- **Which car.** Every part shows the car the cameras follow (§G3), and changes
+  with it: its meters, lamps, odometers, steering, pedals and tyres, its position,
+  its name, and the map's own-car dot (drawn over the others). The lap count, the
+  lap clock, Best (the car's race entry's best lap) and Total (the entry's laps,
+  plus the running lap until the car finishes) are the followed car's. Last and
+  the lap-time list hold the laps posted while each car was followed, so a switch
+  keeps the earlier ones until the new car crosses the line
+  (`RaceScreen::followed_car_hud`, `race::lap_list_of`, test
+  `race_replay_followed_car_lap_list`). Ours: a computer car shows the automatic
+  mark (`>`) [?].
+
 A theater demonstration draws the items on its run's own layout instead (§G7).
 
 ### §D10 Time format
@@ -1591,7 +1606,7 @@ is the view's reset (§H8; in mode 1 a cut at once).
   turn on board or a re-arm, §H8) the director draws, and with p = 0.07, while
   the followed car has a battle partner (§G3), the camera turns on board the
   partner's car (a bumper view: 0.62 m up, 0.15 m behind the nose, vertical FOV
-  0.9 rad). That on-board cut lasts until the shot ends (§H8): the course record
+  0.9 rad; the partner's car is not drawn, as on every on-board mount). That on-board cut lasts until the shot ends (§H8): the course record
   under it runs out and the gate opens, or a new target is set (a new followed
   car or partner, §G3). Without a partner it never cuts on board. It frames the
   followed car with its partner (§G3).
@@ -1650,10 +1665,13 @@ keep each player's car: none of this applies to them.
 opens the pause, §E2):
 
 - **Up / Down** (modes 0 and 3, and mode 2 with TARGET MANUAL): the next /
-  previous car, wrapping, with a new shot for the new car (below, §H8).
+  previous car, wrapping (below, §H8).
 - **Cross** (modes 0, 2 and 3): the driver's view on the followed car (the view
-  the player last drove with) and back. Back on the replay cameras the view's
+  the player last drove with) and back. The view sits at that car's own camera
+  points (its in-car eye, its chase point: `CameraRig::set_car_mounts`, bound
+  with the camera's car), and in the in-car view that car is not drawn. Back on the replay cameras the view's
   reset re-arms the shot (§H8). A new or restarted replay starts on the replay cameras.
+  Licence and time-trial demonstrations take Cross the same way.
 - **Cross, Circle, L1, R1** (mode 1): a new cut (§G2).
 - **Up / Down** (mode 1): the race-sound level inside the sections the music
   marks, +0.1 / -0.1, kept in 0 .. 1 (`CutClock::step_level`). Outside such
@@ -1676,10 +1694,12 @@ trigger bound to accelerate is still R2 in a replay.
 **By view mode.**
 
 - **Modes 0 and 3.** MANUAL only, never a partner. A new car is aimed at over
-  15 frames and held 15 frames. Up / Down re-arm the shot for the new car (§H8):
-  a shot that has run out for it gives way to the record at the new car's D
-  whatever its progress, else the camera turns on board; for 15 frames after the
-  change a cut may take a record at any progress. The attract demo in mode 0 moves to
+  15 frames and held 15 frames. Up / Down: a shot the new car is inside of goes
+  on, the aim moving to it; one it is outside of gives way to the record at the new
+  car's D whatever its progress, else the camera turns on board (§H8). In the
+  standing-start hold the shot is always re-armed. For the aim's 15 frames a cut may
+  take a record at any progress; once a new shot has ended the move, until the next
+  change of target (`ReplayDirector::car_changed`). The attract demo in mode 0 moves to
   the next car once 300 frames (5 s) have passed and
   the current shot's gate is open (§H8: in mode 0, once the shot has run out
   and any 3 s hold is over), then counts the 300 frames again; its new shot is
@@ -1690,8 +1710,8 @@ trigger bound to accelerate is still R2 in a replay.
   frames.
 - **Mode 2.** MANUAL: Up / Down change the car; the new car is framed with its
   partner, aimed at over 60 frames and held 120 frames, and its new shot is
-  searched at once (§H8), the current record included, at any progress for the
-  next 120 frames. TOP / AUTO: when the interest scores want another car (below),
+  searched at once (§H8), the current record included, at any progress until the
+  next change of target. TOP / AUTO: when the interest scores want another car (below),
   the cameras switch to it once the course camera's shot (or its turn on board)
   is 180 frames (3 s) old (`ReplayDirector::camera_fresh`), the followed car's
   hold is over, and the switch gate is open: the shot is over, or the shot length
@@ -1699,9 +1719,18 @@ trigger bound to accelerate is still R2 in a replay.
   §G14). The aim moves to the new car (and its partner) over 60 frames, and the
   new car is held 120 frames (2 s). The switch sets a new target: a shot the new
   car is outside of, an on-board shot or a 0x400 record ends and a new one is
-  searched at once (§H8); otherwise the shot goes on. When the followed car's
-  battle begins or ends, the aim moves likewise, the car is held 120 frames and
-  the new target ends an on-board or 0x400 shot (re-armed, §H8).
+  searched at once (§H8), and so does one the new car is far off the view of
+  (`ReplayDirector::off_view`: more than 180 / zoom degrees across or 135 / zoom up
+  or down from where the camera looks); otherwise the shot goes on. When the followed
+  car's battle begins or ends, the aim moves likewise and the car is held 120 frames;
+  the shot goes on (an on-board cut stays on the car it took).
+
+**The aim's move and the shots** (issue 442). A new shot of modes 0, 2 and 3 ends the
+aim's move: its first frame aims at the new target itself (`set_settled_aim`,
+`take_aim_cut`). A new target while the aim still moves re-arms the shot. Another car as
+the target (`target_set(true)`, or any other car tried by a mode-1 cut) forgets the last
+aim point, so the next shot's filters start still (§H6a). The move runs between its 60 Hz
+frames at other frame rates (`RaceScreen::aim_replay_camera`).
 
 A held car's battle state stands still, and in mode 2 a held car is not left
 for a TOP / AUTO pick. The aim moves from the last target eased by 3t^2 - 2t^3.
@@ -1985,11 +2014,29 @@ ghost; races, 2P battles and the free practice before a GT race have none. The
 ghost is a car of the race: the player's car once more, driven by a recorded
 run's pad inputs (`src/sim/exact/control_record.h`; the race's
 `sim::exact::SoloRecorders`). It touches nothing: the player's car drives
-through it. It is drawn as a translucent car (alpha 0.4) in live runs only (not
-in replays, demonstrations or the quick menus' backdrops), and not while the
-computer drives it (such as a flying start's run-up to the line). A visit
-starts without one: it comes from the visit's runs or from LOAD GHOST (nothing
-is loaded by itself).
+through it. It is drawn in live runs only (not in replays, demonstrations or
+the quick menus' backdrops), and not while the computer drives it (such as a
+flying start's run-up to the line). A visit starts without one: it comes from
+the visit's runs or from LOAD GHOST (nothing is loaded by itself).
+
+**How it is drawn** (measured from a GS dump of a 0-400 m machine test retry,
+2026-12-01): the ghost car is drawn just before the player's car, whole and
+with every pass the player's car has, in the same GS state: its shadow, the
+body opaque with depth test and depth writes, the glass and lamps blended,
+the reflection passes, then the wheels with the same passes. The one
+difference is SCANMSK: the ghost's draws touch only every other row of the
+640 x 448 frame, the rows' parity swapped each frame. The field the game shows
+takes each of its 224 lines from two rows ((1, 2, 1) / 4 over three rows), so
+the ghost there is half the picture's colour and half what lies behind it: a
+50 % ghost, with no blending inside it (its own hidden faces stay hidden;
+nothing of one panel shows through another). Ours: with MSAA, the ghost's
+items drawn, depth and all, into half of each pixel's samples, the halves
+swapped each frame as GT3 swaps its rows (`DrawItem::half_samples`, the
+`model_frag_half` shader's sample mask), which resolves to the same even 50 %
+with no pattern; without MSAA (and on OpenGL ES, which has no sample masks),
+half its pixels through the 4 x 4 ordered dither (`DrawItem::fade` 0.5). The
+wheels are drawn as any car's not followed by the camera, without the showroom
+rims' turned copies (`CarLook::spin_copies`).
 
 **License tests, time trials, machine tests: the best run.** The ghost is a whole
 run, in step with the current run from its first tick: its car drives the run
@@ -2241,6 +2288,27 @@ So in a telephoto shot focused on the car, the road in front and the scenery beh
 steps; in a wide shot focused far away nothing is blurred but what is very close to the
 camera. The sky and backdrop count as infinitely far: they take every far layer drawn.
 
+### §G18 Film replay picture (ours)
+
+Not in the original. A replay's Select list has "Replay picture:
+Standard", which steps through Film 448p and Film 720p and back each time it is chosen; the
+choice is kept for the next replay (`[video] super_sampled_ps2` = off | 448p | 720p). Standard is
+the default. It applies to replays only: after a race and in the Replay Theater, where photo
+mode may open. Demonstrations, the attract demo, GT Mode's Preview, the race behind the quick
+menus and live racing never use it. It is not offered in VR, or on GPUs without a half-float
+render target.
+
+With Film chosen the replay plays at about 30 frames a second, each frame the mean of 4 to 64
+pictures at 640 x 448 (Film 448p, the original's frame) or 960 x 720 (Film 720p), shown 4:3
+with black bars, the HUD and menus laid out round it. The pictures are spread over the
+whole time since the last frame (motion blur over a full-frame shutter), each moved by its own
+fraction of a pixel (anti-aliasing) and seen through its own point of the replay's lens where
+the replay has depth of field (§G17; the blurred layers are not drawn). As many pictures are
+drawn as fit in each frame's time at 30 frames a second, fewer when frames come late.
+The trail (§G16), the wheels' spin blur and MSAA are off meanwhile; the sound and music play as
+they are. Photo mode and the video export draw as they always do, and the picture goes back to
+Film when they close.
+
 ---
 
 ## §H Cameras
@@ -2311,7 +2379,7 @@ the view does not judder.
   - Look back takes over while held. No mirror while the view is turned more
     than 0.35 rad (20°) to the side.
   - On phones a drag on the open screen, away from the controls, does the same.
-- **Rear-view mirror** (in-car views, not in replays, not while looking back or
+- **Rear-view mirror** (in-car views, not in replays or demonstrations, not while looking back or
   turned to the side):
   - **Placement.** A 240 x 64 rectangle at (200, 20) of the frame (pushed by
     106.667 in 16:9) with a 1-unit black outline. On a 4:3 2P half it is
@@ -2395,7 +2463,13 @@ attract demo.
   start on, cover the start and run on across the line; then
   k = ((lap - 1) mod nvar) + 1 (`GtrcScript::lap_variant`). This gives
   consecutive laps different cuts. Trial Mountain has 66 records and 3 variants
-  (test `race_replay_cameras`).
+  (test `race_replay_cameras`). Ours draws the car between physics steps, so its
+  drawn s and its lap counter (stepped on the physics step that crosses the line)
+  disagree for a frame at the line; the lap the cameras use steps as the drawn s
+  wraps (`ReplayDirector::seam_lap`, test `replay_director_seam_lap`), and mode 1's
+  cuts take the player's s from the same physics step as its lap. Otherwise that
+  frame put the shot a lap off: a stray cut for a frame or two, then on board
+  (issue 402).
 - **The records at D** (`GtrcScript::records_at`, test `race_replay_lap_variants`).
   Only the last record starting at or before D counts, when D is before its end
   (an earlier record that also contains D is not found). When that is the list's
@@ -2421,8 +2495,8 @@ attract demo.
   - Eye and target come from the curves (or the car, see the kind bits).
   - The zoom is clamped to the record's limits (when max > min) and kept at 0.2
     or more.
-  - The zoom is smoothed towards that value at 4 per second, snapping on a cut.
-    The rate is approximate: the game's is not known.
+  - The zoom moves towards that value on a spring (§H6a), set on a shot's first
+    frame.
 - **Field of view.** The zoom is 1 / tan of the horizontal half-angle across the
   640-pixel frame; on the 448-line frame that gives vertical FOV
   = 2 atan(0.7 / zoom) (`ReplayDirector::zoom_fovy`), as for the player views
@@ -2444,6 +2518,48 @@ point midway between the two, with the shot widened (§G3). Mode 1's procedural
 cameras follow the cut's car alone (§G15). The test reports 197 shots over a
 Trial Mountain lap (lap 1) sampled every 20 m, 190 of them within 160 m of the
 car.
+
+### §H6a The camera operator
+
+A course shot does not hold the car dead centre. Every 60 Hz frame of a course shot
+(any view mode; `race::CourseCameraAim`, `ReplayDirector::evaluate`, test
+`course_camera_aim_*`), angles in degrees, yaw = 180 - atan2(x, z) and pitch =
+-atan2(y, |xz|) (positive looks down) of the direction to the aim point:
+
+- **The shot's first frame** (a cut, or the record set again): the zoom is set to the
+  record's (mode 1's wide shot: 1.0) and each angle's filter is reset to the angle of
+  the aim point now, turning at (now - target) degrees per second, where the target is
+  the angle of last frame's aim point (without its 0.4 m lift) while the cameras follow
+  the same car, else the angle now; mode 1's yaw seed (§G2) adds -90 .. -30 degrees to
+  the yaw target, so the camera starts by swinging off and back. The pitch filter of a
+  record looking at the car aims 0.4 k cos(pitch) degrees higher, k = 30 / zoom: the
+  car sits about a quarter of the half-height below the middle of the picture.
+- **Records looking at the car**, every later frame, for each angle θ (the pitch less
+  0.4 k cos θ):
+  - the lead: θ + 5 Δ, Δ its change since the last frame, led on by
+    k (2u - u²), u = min(5 |Δ| / 3k, 1), in Δ's direction;
+  - the error: (lead - shown), the difference brought into -180 .. 180;
+  - the gain g = (n + 1) / 2 + 0.2, n a random spring's value (below), 0.2 .. 1.2;
+  - the speed v (degrees per second) changes by 2 (300 g e - 30 v) / 60, at most 25
+    either way, and stays within ±250; the angle shown moves by v / 60 (0 .. 360).
+  - The random spring chases targets in -76.8 .. 128 (shown / 128): every third frame
+    a new target with p 1 - (0.99333 - 0.1575 |a|) (a = 1: 16.4 %); the value moves by
+    v' += (60 (target - x) - 10 v') / 60, x += v' / 60. Each filter has its own, seeded
+    from a clock value at the shot's first frame.
+  - The bob: a third spring, its odds raised by a = the yaw's speed / 30 (clamped to
+    ±1), tips the pitch shown by (n / 3) min(k, 5) a degrees: up to 1.7 degrees while the
+    camera pans.
+- **Records aiming at their target curves**: the angles straight at the target.
+- **The zoom** springs towards the record's: v += (30 (want - zoom) p - 10 v) / 60
+  (p = 1 zooming out; zooming in, the aim's move between cars, 1 - frames left / its
+  frames, or 1 with a pair), v within -30 .. 10 per second, zoom += v / 60.
+- Ours steps at 60 Hz, each frame on the aim point and camera where they were at that
+  frame's moment (between the two shown frames around it), and blends the last two
+  frames between them, both angles the short way round (the pitch is 359.x one frame and
+  -0.x the next as the camera aims across level): shown frames at another rate or
+  unevenly paced (a phone missing refreshes) see the same camera as an even 60 Hz
+  (issue 402); the raw angles use
+  the host's atan2 (the program's 0x245C10 is not ported), the rest the EE's arithmetic.
 
 ### §H7 Fallback TV cameras
 
@@ -2744,17 +2860,32 @@ k = 0, so no glare is drawn.
   courses, §I3), the headlamp pool (node 5), node 6, then the body and wheels,
   which cover them.
 - **Level of detail.** The body, wheels and moving parts are drawn at one of the
-  model's levels of detail. GT3 picks the level from the projected size of a 3 m
-  sphere around the car; ours approximates it by the distance from the camera:
-  full detail under 30 m, the second level under 80 m, the third beyond.
-  `[video] full_car_detail = on` (the default except on phones and tablets) draws
-  every car in full detail at any distance.
+  model's levels of detail, picked by the size on screen of a 3 m sphere around
+  the car against a limit the course sets (docs/specs/presentation.md §U). At the
+  chase camera's lens a car has full detail up to 7.6 m and the second level up
+  to 22.9 m on most courses, and the third beyond. The view's own car (the
+  player's, a split-screen half's player's, a replay's followed car) keeps each
+  level twice as far, 15.1 m and 45.8 m. Special Stage Route 5 (wet) and the
+  skid pads of the license tests have half these distances. A longer lens
+  carries them farther in proportion, so a distant car a trackside camera zooms
+  in on is drawn as finely as a near one of that size; a split-screen half, whose
+  picture is smaller, brings them nearer. The rear-view mirror and the wet road's
+  reflections always have the third level, the license menu's box and the car
+  pictures full detail. Ours: a headset's view goes by the distance at the chase
+  camera's lens.
+  Ours: `[video] car_detail` (Settings → Display → Car detail in races): `original`
+  is that rule; `high` (the default on phones and tablets) draws more cars in full
+  detail than that while the game keeps 60 frames a second; `full` (the default
+  elsewhere) draws every car in full detail in every view. Photo mode and exported
+  videos draw every car in full detail on any device.
 - **Wheels.** GT3's races draw the race wheels (`wheel/`): flat rims with the
   spokes painted on and cut out, and simpler tyres; only the menus load the
   modelled rims and finer tyres (`menu/cars`, `menu/wheel`). Ours draws the
   menus' wheels at full detail with `[video] showroom_wheels = on` (the default
   except on phones and tablets). A wheel that has only one kind of model (a
-  modified game's) draws that one in both places, whatever the setting. Ours blurs their spinning modelled rims over
+  modified game's) draws that one in both places, whatever the setting. The brake
+  discs and calipers behind a modelled rim sit far enough in to stay behind its
+  hub and spokes. Ours blurs their spinning modelled rims over
   the same turn GT3 blurs its rims over, by copies of the rim itself, so the
   blur grows smoothly from a standstill. The menus' rims have their light painted
   in (one side of the spokes brighter) and never turn there; ours evens that light
@@ -2762,8 +2893,8 @@ k = 0, so no glare is drawn.
   it (a standing rim looks a little flatter than in the menus).
 - Ours: `DrawItem::in_order` draws an item whole at its place (its opaque
   meshes, then its blended ones in model order) before later items' opaque
-  meshes: the course scenery, the wet-road frame passes and each car shadow.
-  Billboards and tire smoke stay in the depth-sorted blended pass.
+  meshes: the course scenery, its billboards, the wet-road frame passes and each
+  car shadow. Tire smoke stays in the depth-sorted blended pass.
   `DrawItem::nodes` limits an item to the meshes of a visibility list's nodes,
   in the list's order (the scenery, its billboards, the reflection map's
   scenery, the wet road's models). Where GT3 switches a view's list at once,
@@ -2988,8 +3119,11 @@ Route 5's wet class has opacity 0.09 with gravity 0.51.
 The course's sprites (slot 30, `BLBd`: trees, spectators; `race::Billboards`)
 are each a quad of the sprite type's width x height, standing on its position.
 The quads turn about the vertical to face the camera, and are re-faced only when
-the camera's right axis changes. They are alpha-tested and unlit, with vertex
-color x 2 (0x80 = 1.0).
+the camera's right axis changes. They are unlit, with vertex color x 2
+(0x80 = 1.0), and drawn as GT3 draws them: blended (Cs - Cd) As + Cd, where the
+texel x vertex alpha is exactly 1 written with depth, elsewhere blended without
+depth writes (soft leaf and crowd edges), right after the view's scenery and
+before the cars.
 
 ### §L3 Pylons
 

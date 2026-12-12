@@ -1,6 +1,6 @@
 // Texture packs (formats/texture_pack.h) and binary glTF export (formats/model/gltf_export.h):
 // keys and file names, pack folders and mod priority, replacements in full and cut, the dump,
-// and export round trips through load_glb. Synthetic data, plus NTSC-U disc checks.
+// PCSX2's texture names and pack imports, and export round trips through load_glb. Synthetic data, plus NTSC-U disc checks.
 
 #include "test_framework.h"
 
@@ -16,7 +16,12 @@
 #include "formats/texture_pack.h"
 #include "vfs/vfs.h"
 
+#define XXH_INLINE_ALL
+#include "../third_party/xxhash/xxhash.h"
+
+#include <cinttypes>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 using namespace gt3r;
@@ -152,6 +157,32 @@ TEST(texture_pack_replaces_decoded_sets) {
     CHECK(raw.size() == 1 && raw[0].width == 4); // the disc's, for keys
 }
 
+// Cars (Options::gs_mip_levels): a texture whose TEX1 has MXL 0 is sampled from its full-size image
+// only, as the GS samples it; MXL > 0 keeps its mips, and so does a texture pack's picture.
+TEST(texture_set_mip_levels_follow_tex1) {
+    Bytes set = synthetic_set(false);
+    std::vector<scene::Texture> t;
+    gtm1::decode_texture_set(set, t, "t", 0, nullptr, false, nullptr, nullptr, true);
+    CHECK(t.size() == 1 && t[0].no_mips); // (TEX1 0: MXL 0)
+    t.clear();
+    gtm1::decode_texture_set(set, t, "t", 0, nullptr, false);
+    CHECK(t.size() == 1 && !t[0].no_mips); // courses: unchanged
+    put64(set, 0x38, 2ull << 2);           // MXL 2
+    t.clear();
+    gtm1::decode_texture_set(set, t, "t", 0, nullptr, false, nullptr, nullptr, true);
+    CHECK(t.size() == 1 && !t[0].no_mips);
+
+    const Bytes plain = synthetic_set(false);
+    const auto dir = test::temp_dir("tp-mips");
+    auto pack = std::make_shared<texture_pack::Pack>();
+    const u64 key = texture_pack::keys_of_set(plain)[0];
+    pack->add_file(key, write_png(dir / (texture_pack::key_name(key) + ".png"), 8, 8, ramp(8, 8)));
+    PackScope scope(pack);
+    t.clear();
+    gtm1::decode_texture_set(plain, t, "t", 0, nullptr, true, nullptr, nullptr, true);
+    CHECK(t.size() == 1 && t[0].width == 8 && !t[0].no_mips);
+}
+
 TEST(texture_pack_cuts_region_clamped_textures) {
     // REGION_CLAMP u 1..2, v 0..3: Tex1::decode keeps a 2x4 part of the 4x4 texture.
     const u64 clamp = 2 | (0ull << 2) | (1ull << 4) | (2ull << 14);
@@ -282,6 +313,90 @@ TEST(glb_export_round_trip) {
     CHECK(json2.find("\"LOD 0\"") != std::string::npos && json2.find("\"LOD 1\"") != std::string::npos);
 }
 
+// A tyre's picture is in the car's race file and, larger, in its menu file: a picture for either
+// one shows on both (issue 457), and each one's own picture comes first.
+TEST(texture_pack_disc_tyres) {
+    Disc* disc = test::any_region_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    const auto read = [&](const std::string& path) -> std::optional<Bytes> {
+        const Volume::Entry* e = disc->volume().find(path);
+        return e ? std::optional<Bytes>(disc->volume().read(*e)) : std::nullopt;
+    };
+    // The disc's first car with both files (Gran Turismo Concept's are others than GT3's).
+    std::string model;
+    for (const std::string& name : disc->volume().list_dir("cars/day/"))
+        if (model.empty() && race_tyre(read, name) && menu_tyre(read, name)) model = name;
+    const std::optional<Bytes> race = read("cars/day/" + model), menu = read("menu/cars/" + model);
+    const std::optional<Bytes> race_gttr = race_tyre(read, model), menu_gttr = menu_tyre(read, model);
+    CHECK(race && menu && race_gttr && menu_gttr);
+    if (!race || !menu || !race_gttr || !menu_gttr) return;
+    const auto key = [](const Bytes& gttr) { return texture_pack::keys_of_set(ByteSpan(gttr).subspan(rd32(gttr, 0x1C))).at(0); };
+    const u64 race_key = key(*race_gttr), menu_key = key(*menu_gttr);
+    CHECK(race_key != menu_key);
+
+    const auto dir = test::temp_dir("tp-tyres");
+    const std::vector<u32> green(32 * 16, 0xFF00FF00u), blue(32 * 16, 0xFFFF0000u);
+    const std::string green_png = write_png(dir / "green.png", 32, 16, green), blue_png = write_png(dir / "blue.png", 32, 16, blue);
+
+    // The tyre texture the front left wheel of a LOD draws.
+    const auto tyre = [](const scene::Model& m, int lod) {
+        for (const scene::Mesh& mesh : m.meshes)
+            if (mesh.lod == lod && mesh.name.rfind("wheel_fl_tyre", 0) == 0)
+                for (const scene::Primitive& p : mesh.primitives)
+                    if (p.texture >= 0) return m.textures.at(size_t(p.texture)).rgba.vec();
+        return std::vector<u32>();
+    };
+    int asked = 0;
+    CarModelOptions menu_opt, race_opt, showroom_opt;
+    menu_opt.menu_tyres = true;
+    menu_opt.other_tyre = [&] { return ++asked, race_tyre(read, model); };
+    race_opt.lod = -1;
+    showroom_opt = race_opt;
+    race_opt.other_tyre = [&] { return ++asked, menu_tyre(read, model); };
+    showroom_opt.showroom_car = *menu;
+    struct Shown {
+        std::vector<u32> menu, race, near, far; // near, far: levels 0 and 1 of the race with showroom wheels
+    };
+    const auto shown = [&] {
+        const scene::Model r = load_car_model(*race, race_opt, model), s = load_car_model(*race, showroom_opt, model);
+        return Shown{tyre(load_car_model(*menu, menu_opt, model), 0), tyre(r, 0), tyre(s, 0), tyre(s, 1)};
+    };
+    const Shown disc_own = shown();
+    CHECK(!disc_own.menu.empty() && !disc_own.race.empty() && disc_own.menu == disc_own.near && disc_own.race == disc_own.far);
+    CHECK(asked == 0); // no pack: the other file is not read
+    {
+        auto pack = std::make_shared<texture_pack::Pack>();
+        pack->add_file(race_key, green_png);
+        PackScope scope(pack);
+        const Shown s = shown();
+        CHECK(s.menu == green && s.race == green && s.near == green && s.far == green);
+    }
+    {
+        auto pack = std::make_shared<texture_pack::Pack>();
+        pack->add_file(menu_key, blue_png);
+        PackScope scope(pack);
+        const Shown s = shown();
+        CHECK(s.menu == blue && s.race == blue && s.near == blue && s.far == blue);
+    }
+    {
+        auto pack = std::make_shared<texture_pack::Pack>();
+        pack->add_file(race_key, green_png);
+        pack->add_file(menu_key, blue_png);
+        PackScope scope(pack);
+        asked = 0;
+        const Shown s = shown();
+        CHECK(s.menu == blue && s.race == green && s.near == blue && s.far == green);
+        CHECK(asked == 0); // each has its own
+    }
+    {
+        auto pack = std::make_shared<texture_pack::Pack>();
+        pack->add_file(race_key ^ menu_key, green_png); // some other texture's
+        PackScope scope(pack);
+        const Shown s = shown();
+        CHECK(s.menu == disc_own.menu && s.race == disc_own.race && s.near == disc_own.near && s.far == disc_own.far);
+    }
+}
+
 TEST(texture_pack_disc_car) {
     Disc* disc = test::test_disc();
     if (!disc) SKIP("needs GT3R_DISC");
@@ -364,4 +479,267 @@ TEST(texture_pack_pcsx2_pack_import) {
         CHECK(img.rgba.size() == 64 && img.rgba[0] == full[0].rgba[0] && img.rgba[7] == full[0].rgba[3]);
         CHECK(texture_pack::key_in_file_name(written.substr(written.find_last_of('/') + 1)) == key);
     }
+}
+
+TEST(texture_pack_pcsx2_pack_import_parts) {
+    // A game whose files have parts names them itself: the index and the whole textures by that name.
+    const u64 clamp = 2 | (1ull << 4) | (2ull << 14);
+    const Bytes set = synthetic_set(false, clamp);
+    Bytes file(16, 0);
+    file.insert(file.end(), set.begin(), set.end());
+    const std::string part_name = "car/x/paint01";
+    texture_pack::Pcsx2Index index;
+    texture_pack::for_each_texture(part_name, file, [&](const texture_pack::FileTexture& ft) { index.add_texture(part_name, ft); });
+    std::vector<scene::Texture> full;
+    gtm1::decode_texture_set(set, full, "", 0, nullptr, false);
+    const u64 key = texture_pack::key_of(4, 4, full[0].rgba.data());
+    std::vector<u32> part;
+    for (u32 y = 0; y < 4; ++y)
+        for (u32 x = 1; x < 3; ++x) part.push_back((full[0].rgba[y * 4 + x] & 0x00FFFFFFu) | 0x80000000u);
+    std::optional<texture_pack::Pcsx2Index::Match> m = index.find(2, 4, part);
+    CHECK(m && m->key == key && m->path == part_name && m->part.x == 1);
+
+    const auto pack = test::temp_dir("tp-pcsx2-parts");
+    const std::string name = "0123456789abcdef-fedcba9876543210-r2x4-00001234.png";
+    write_png(pack / "dumps" / name, 2, 4, part);
+    write_png(pack / "replacements" / name, 4, 8, std::vector<u32>(4 * 8, 0x80112233u));
+    const auto out = pack / "out";
+    std::vector<std::string> asked;
+    texture_pack::Pcsx2Import r = texture_pack::import_pcsx2_pack(
+        pack.string(), index, out.string(), [&](const std::string& p, const std::function<void(const texture_pack::FileTexture&)>& each) {
+            asked.push_back(p);
+            if (p == part_name) texture_pack::for_each_texture(p, file, each);
+        });
+    CHECK(r.converted == 1 && r.failed.empty() && asked.size() == 1 && asked[0] == part_name);
+    const std::optional<Bytes> data = read_host_file((out / (name.substr(0, name.size() - 4) + "-" + texture_pack::key_name(key) + ".png")).string());
+    CHECK(data.has_value());
+    if (data) {
+        PngImage img = decode_png(*data);
+        CHECK(img.width == 8 && img.height == 8 && img.rgba[2] == 0xFF112233u && img.rgba[0] == full[0].rgba[0]);
+    }
+}
+
+namespace {
+
+std::string xxh_hex(const void* data, size_t size) {
+    char b[24];
+    std::snprintf(b, sizeof b, "%" PRIx64, u64(XXH3_64bits(data, size)));
+    return b;
+}
+
+// synthetic_set's palette as the CLUT holds it: entry e = 0x80000000 | e * 0x10101.
+std::string synthetic_palette_hash() {
+    u32 pal[16];
+    for (u32 e = 0; e < 16; ++e) pal[e] = 0x80000000u | (e * 0x10101u);
+    return xxh_hex(pal, sizeof pal);
+}
+
+} // namespace
+
+TEST(texture_pack_pcsx2_names) {
+    // The 4x4 T4 texture is smaller than a T4 block (32x16): its texels, one byte each, row by row.
+    {
+        const Bytes data = synthetic_set(false);
+        const Tex1 set = Tex1::parse(data);
+        GsMemory gs;
+        set.upload(data, gs);
+        u8 texels[16];
+        for (u32 y = 0; y < 4; ++y)
+            for (u32 x = 0; x < 4; ++x) texels[y * 4 + x] = u8((x + y) & 3);
+        const texture_pack::Pcsx2Name n = texture_pack::pcsx2_name(set, gs, 0);
+        // T4 (0x14), TW 2, TH 2.
+        CHECK(n.name == xxh_hex(texels, 16) + "-" + synthetic_palette_hash() + "-00000894");
+        CHECK(n.part.x == 0 && n.part.width == 4 && n.part.height == 4);
+    }
+    // A REGION_CLAMP that cuts the width (u 1..2): the region's texels, and its size in the name.
+    {
+        const Bytes data = synthetic_set(false, 2 | (1ull << 4) | (2ull << 14));
+        const Tex1 set = Tex1::parse(data);
+        GsMemory gs;
+        set.upload(data, gs);
+        u8 texels[8];
+        for (u32 y = 0; y < 4; ++y)
+            for (u32 x = 1; x < 3; ++x) texels[y * 2 + x - 1] = u8((x + y) & 3);
+        const texture_pack::Pcsx2Name n = texture_pack::pcsx2_name(set, gs, 0);
+        CHECK(n.name == xxh_hex(texels, 8) + "-" + synthetic_palette_hash() + "-r2x0-00000894");
+        CHECK(n.part.x == 1 && n.part.width == 2 && n.part.height == 4);
+    }
+    // A region over the whole texture is no region.
+    {
+        const Bytes data = synthetic_set(false, 2 | (2ull << 2) | (3ull << 14) | (3ull << 34));
+        const Tex1 set = Tex1::parse(data);
+        GsMemory gs;
+        set.upload(data, gs);
+        const std::string name = texture_pack::pcsx2_name(set, gs, 0).name;
+        CHECK(name.find("-r") == std::string::npos && name.size() > 9 && name.compare(name.size() - 9, 9, "-00000894") == 0);
+    }
+    // A 16x16 CT32 texture fills four 8x8 blocks: the blocks a row at a time, as memory holds them.
+    {
+        Bytes d(0x500, 0);
+        std::memcpy(&d[0], "Tex1", 4);
+        put32(d, 0x0C, u32(d.size()));
+        put16(d, 0x14, 1), put16(d, 0x16, 1);
+        put32(d, 0x18, 0x30), put32(d, 0x1C, 0x60);
+        put64(d, 0x30, 0 | (1ull << 14) | (0ull << 20) | (4ull << 26) | (4ull << 30) | (1ull << 34));
+        put32(d, 0x60, 0x100), put16(d, 0x64, 0), d[0x66] = 1, d[0x67] = 0x00, put16(d, 0x68, 16), put16(d, 0x6A, 16);
+        for (u32 i = 0; i < 256; ++i) put32(d, 0x100 + 4 * i, 0x80000000u | i * 0x010203u);
+        const Tex1 set = Tex1::parse(d);
+        GsMemory gs;
+        set.upload(d, gs);
+        // The page's blocks: (0,0) 0, (8,0) 1, (0,8) 2, (8,8) 3.
+        CHECK(GsMemory::block_of(0, 1, 0x00, 8, 0) == 1 && GsMemory::block_of(0, 1, 0x00, 0, 8) == 2 && GsMemory::block_of(0, 1, 0x00, 8, 8) == 3);
+        CHECK(GsMemory::block_of(0, 2, 0x14, 32, 0) == 2 && GsMemory::block_of(0, 2, 0x14, 0, 16) == 1);
+        Bytes blocks;
+        for (u32 b : {0u, 1u, 2u, 3u}) blocks.insert(blocks.end(), gs.block(b), gs.block(b) + 256);
+        CHECK(std::memcmp(gs.block(0), &d[0x100], 4) == 0); // texel (0, 0) leads block 0
+        CHECK(gs.block(100)[0] == 0 && gs.block(100)[255] == 0); // a block never written reads as zeros
+        // CT32 (0), TW 4, TH 4; no palette.
+        CHECK(texture_pack::pcsx2_name(set, gs, 0).name == xxh_hex(blocks.data(), blocks.size()) + "-00001100");
+    }
+}
+
+TEST(texture_pack_pcsx2_pack_import_by_name) {
+    // A pack with replacements/ only: the picture is recognised by the name PCSX2 gives the texture.
+    const u64 clamp = 2 | (1ull << 4) | (2ull << 14); // u 1..2: PCSX2's picture is a 2x4 part
+    const Bytes set = synthetic_set(false, clamp);
+    Bytes file(16, 0);
+    file.insert(file.end(), set.begin(), set.end());
+    texture_pack::Pcsx2Index index;
+    index.add_file("menu/x", file);
+    const Tex1 parsed = Tex1::parse(set);
+    GsMemory gs;
+    parsed.upload(set, gs);
+    const std::string name = texture_pack::pcsx2_name(parsed, gs, 0).name;
+    CHECK(index.names() == 1);
+    std::vector<scene::Texture> full;
+    gtm1::decode_texture_set(set, full, "", 0, nullptr, false);
+    const u64 key = texture_pack::key_of(4, 4, full[0].rgba.data());
+    std::optional<texture_pack::Pcsx2Index::Match> m = index.find_name(name);
+    CHECK(m && m->key == key && m->part.x == 1 && m->part.width == 2 && m->path == "menu/x");
+    CHECK(!index.find_name("0123456789abcdef-00000894"));
+
+    const auto pack = test::temp_dir("tp-pcsx2-names");
+    write_png(pack / "replacements" / "sub" / (name + ".png"), 4, 8, std::vector<u32>(4 * 8, 0x80112233u));
+    write_png(pack / "replacements" / "0123456789abcdef-00000894.png", 2, 2, ramp(2, 2)); // no such texture, no dump
+    const auto out = pack / "out";
+    auto read = [&](const std::string& p) { return p == "menu/x" ? std::optional<Bytes>(file) : std::nullopt; };
+    texture_pack::Pcsx2Import r = texture_pack::import_pcsx2_pack(pack.string(), index, out.string(), read);
+    CHECK(r.pictures == 2 && r.converted == 1 && r.named == 1 && r.no_dump.size() == 1 && r.unmatched.empty() && r.failed.empty());
+    const std::optional<Bytes> data = read_host_file((out / (name + "-" + texture_pack::key_name(key) + ".png")).string());
+    CHECK(data.has_value());
+    if (data) {
+        // The whole texture at the picture's scale, the picture at u 2..5 (PCSX2's alpha 0x80 = opaque).
+        PngImage img = decode_png(*data);
+        CHECK(img.width == 8 && img.height == 8 && img.rgba[2] == 0xFF112233u && img.rgba[0] == full[0].rgba[0]);
+    }
+}
+
+TEST(texture_pack_pcsx2_direct_legacy_region) {
+    const auto canonical = texture_pack::pcsx2_lookup_name(
+        "24cb212751442f2f-40bd1faa9755982b-r600000-000059d4.png");
+    CHECK(canonical && *canonical == "24cb212751442f2f-40bd1faa9755982b-r96x0-000019d4");
+    CHECK(!texture_pack::pcsx2_lookup_name("24cb212751442f2f-000019d4-mip1.png"));
+
+    const u64 clamp = 2 | (1ull << 4) | (2ull << 14); // u 1..2 within a 4x4 texture
+    const Bytes set = synthetic_set(false, clamp);
+    const Tex1 parsed = Tex1::parse(set);
+    GsMemory gs;
+    parsed.upload(set, gs);
+    const std::string name = texture_pack::pcsx2_name(parsed, gs, 0).name;
+    const size_t region = name.find("-r2x0-");
+    CHECK(region != std::string::npos);
+    if (region == std::string::npos) return;
+    std::string legacy = name.substr(0, region) + "-r30001-";
+    const u32 format = u32(std::stoul(name.substr(name.rfind('-') + 1), nullptr, 16));
+    char suffix[16];
+    std::snprintf(suffix, sizeof suffix, "%08x.png", unsigned(format | 0x4000));
+    legacy += suffix;
+
+    const auto mods = test::temp_dir("tp-pcsx2-direct");
+    write_png(mods / "legacy" / "replacements" / "sub" / legacy, 4, 8, std::vector<u32>(32, 0x80112233u));
+    Vfs vfs(nullptr);
+    vfs.scan_mods(mods.string(), nullptr);
+    const auto pack = vfs.textures();
+    CHECK(pack && pack->has_pcsx2());
+    std::vector<scene::Texture> original, replaced, disabled;
+    gtm1::decode_texture_set(set, original, "", 0, nullptr, false);
+    texture_pack::set_pack(pack);
+    gtm1::decode_texture_set(set, replaced, "", 0, nullptr, true);
+    texture_pack::set_pack(nullptr);
+    CHECK(replaced.size() == 1);
+    if (replaced.size() == 1) {
+        CHECK(replaced[0].width == 8 && replaced[0].height == 8);
+        CHECK(replaced[0].rgba[2] == 0xff112233u && replaced[0].rgba[0] == original[0].rgba[0]);
+    }
+    vfs.set_mod_enabled("legacy", false);
+    CHECK(!vfs.textures());
+    gtm1::decode_texture_set(set, disabled, "", 0, nullptr, true);
+    CHECK(disabled.size() == 1 && disabled[0].width == original[0].width);
+
+    const auto oversized = mods / "oversized.png";
+    write_png(oversized, 4100, 8, std::vector<u32>(4100 * 8, 0x80112233u));
+    auto ui = std::make_shared<texture_pack::Pack>();
+    ui->add_pcsx2_file(name, oversized.string(), "legacy");
+    CHECK(!texture_pack::pcsx2_ui_picture(parsed, gs, 0));
+    texture_pack::set_pack(ui);
+    const auto picture = texture_pack::pcsx2_ui_picture(parsed, gs, 0);
+    texture_pack::set_pack(nullptr);
+    CHECK(picture && picture->width == 4096 && picture->height == 7);
+    CHECK(picture && picture->layout_width() == 2 && picture->layout_height() == 4);
+    CHECK(picture && picture->rgba.front() == 0xff112233u);
+}
+
+TEST(texture_pack_pcsx2_registration_and_priority) {
+    const auto root = test::temp_dir("tp-pcsx2-priority");
+    const auto mods = root / "mods";
+    const auto external = root / "external" / "textures" / "SCUS-97328";
+    const Bytes bytes = synthetic_set(false);
+    const Tex1 set = Tex1::parse(bytes);
+    GsMemory gs;
+    set.upload(bytes, gs);
+    const std::string name = texture_pack::pcsx2_name(set, gs, 0).name;
+    write_png(external / "replacements" / (name + ".png"), 8, 8, std::vector<u32>(64, 0x80112233u));
+
+    std::string error;
+    const std::string id = texture_pack::register_pcsx2_pack(mods.string(), (root / "external").string(), "SCUS-97328", error);
+    CHECK(!id.empty() && error.empty());
+    if (id.empty()) return;
+    CHECK(texture_pack::register_pcsx2_pack(mods.string(), (root / "external").string(), "SCUS-97328", error) == id);
+    CHECK(!host_is_directory((mods / id / "replacements").string()));
+
+    const auto base = set.decode(gs, 0);
+    const u64 key = texture_pack::key_of(base.width, base.height, base.rgba.data());
+    write_png(mods / "native" / "textures" / (texture_pack::key_name(key) + ".png"), 8, 8,
+              std::vector<u32>(64, 0xff556677u));
+    Vfs vfs(nullptr);
+    auto check = [&](u32 expected) {
+        vfs.scan_mods(mods.string(), nullptr);
+        texture_pack::set_pack(vfs.textures());
+        auto image = base;
+        CHECK(texture_pack::replace_decoded(bytes, 0, image));
+        CHECK(image.width == 8 && image.rgba.front() == expected);
+        std::vector<scene::Texture> model;
+        gtm1::decode_texture_set(bytes, model, "", 0, nullptr, true);
+        CHECK(model.size() == 1 && model[0].rgba[0] == expected);
+        texture_pack::set_pack(nullptr);
+    };
+    check(0xff112233u); // IDs break equal mod priorities, so pcsx2_external wins.
+    const std::string order = "[mod]\npriority = 1\n";
+    CHECK(write_host_file((mods / "native" / "mod.ini").string(),
+                          ByteSpan(reinterpret_cast<const u8*>(order.data()), order.size())));
+    check(0xff556677u);
+
+    // A PCSX2 picture that cannot replace the texture (too wide once fitted to it) gives way to
+    // the native one below it.
+    const std::string lower = "[mod]\npriority = -1\n";
+    CHECK(write_host_file((mods / "native" / "mod.ini").string(),
+                          ByteSpan(reinterpret_cast<const u8*>(lower.data()), lower.size())));
+    write_png(external / "replacements" / (name + ".png"), 8192, 8, std::vector<u32>(8192 * 8, 0x80112233u));
+    check(0xff556677u);
+
+    // A pack keeps its picture count while it is off.
+    vfs.scan_mods(mods.string(), nullptr);
+    vfs.set_mod_enabled(id, false);
+    for (const ModInfo& m : vfs.mods())
+        if (m.id == id) CHECK(m.texture_count() == 1);
 }

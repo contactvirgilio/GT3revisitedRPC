@@ -80,8 +80,9 @@ int logitech_driver_axis(int axis);
 // joystick (flight sticks, but also odd HID devices such as some keyboards, mice and macro pads).
 enum class AutoRank : u8 { Wheel, LikelyWheel, Gamepad, VrControllers, Other };
 // An "auto" player's device among the ones no other player has, in connection order: the first
-// of the best rank. -1 = none.
-int pick_auto_device(const std::vector<AutoRank>& devices);
+// of the best rank, or `own` (the one the player had before; -1: none) when it has that rank too.
+// -1 = none.
+int pick_auto_device(const std::vector<AutoRank>& devices, int own = -1);
 // The kind of a player's device: none connected is the keyboard's; a gamepad SDL maps the pad's;
 // a wheel (is_wheel, or `named_wheel`: the device the player named was a 0.3 `preset = wheel`'s)
 // the wheel's; any other joystick has no default bindings.
@@ -236,6 +237,30 @@ public:
     static constexpr float kSteeringDeadzoneMax = 0.3f;
     float steering_deadzone(int player) const { return steering_deadzone(players_[player]); }
     void set_steering_deadzone(int player, float deadzone);
+    // Ours: [playerN] clutch_engaged / clutch_grip: where on the Clutch binding's travel the race's clutch takes up, as how
+    // far it is pressed in (0 released .. 1 all the way). Up to clutch_engaged the clutch is fully engaged; from clutch_grip
+    // fully open (it starts to grip there as the pedal comes out); between, it slips. At least kClutchGapMin apart: setting
+    // one past the other pushes the other along. Defaults 0 and 1: the whole travel.
+    static constexpr float kClutchGapMin = 0.05f;
+    float clutch_engaged(int player) const { return players_[player].clutch_engaged; }
+    float clutch_grip(int player) const { return players_[player].clutch_grip; }
+    void set_clutch_engaged(int player, float v);
+    void set_clutch_grip(int player, float v);
+    // How far the clutch is let out of engagement (0 engaged .. 1 open) with the pedal pressed in `pressed` (0..1).
+    static float clutch_travel(float pressed, float engaged, float grip);
+    // Ours, computers only: [playerN] mouse_steering steers races with the mouse, as a wheel, by where
+    // the cursor is across the game's window (its middle is straight ahead): `off` (the default),
+    // `steer`, or `pedals` (steer, and the left button accelerates, the right one brakes). It adds to
+    // the race controls in use, whatever the layout; the menus never read it. [playerN]
+    // mouse_steering_width: the part of the window's width from full lock left to full lock right
+    // (0.1..1, default 0.5). The `mouse.x` / `mouse.y` sources read the same place.
+    enum class MouseSteering : u8 { Off, Steer, Pedals };
+    static constexpr float kMouseWidthMin = 0.1f, kMouseWidthMax = 1.0f;
+    MouseSteering mouse_steering(int player) const { return players_[player].mouse_steering; }
+    void set_mouse_steering(int player, MouseSteering m);
+    float mouse_steering_width(int player) const { return players_[player].mouse_width; }
+    void set_mouse_steering_width(int player, float width);
+    bool any_mouse_steering() const; // a player steers with the mouse (App keeps its cursor in view)
     // [playerN] controller: "auto" (pick_auto_device), part of a device name (any device,
     // whatever its type), or kKeyboardOnly. Reassigns devices.
     static constexpr const char* kKeyboardOnly = "keyboard";
@@ -259,10 +284,17 @@ public:
     // Human label for a source on this player's device (e.g. "Cross" on a
     // PlayStation pad, "A" on Xbox, "Right paddle").
     std::string describe(int player, const InputSource& src) const;
+    // The player's Controller as SDL maps it as a gamepad (its type and face button labels pick
+    // the button prompts, app/button_prompts.h); null for the keyboard, wheels and joysticks.
+    SDL_Gamepad* gamepad(int player) const;
+    // The last input pressed was a keyboard key (false after a controller's button, d-pad or
+    // stick): the button prompts show keys while the player uses the keyboard.
+    bool last_input_was_key() const { return last_input_key_; }
 
     // Ours: the player's chords for actions beyond the pad's buttons (bindings.h PadAction),
     // saved in [playerN.actions]. Pressed: the chord went down in the last update() (once per
-    // press); held: it is down.
+    // press); held: it is down. A chord that is down takes its inputs from the player's pads, each
+    // until it is let go (bindings.h Chord).
     const ActionBindings& actions(int player) const { return players_[player].actions; }
     void bind_action(int player, PadAction a, const Chord& c, bool replace) {
         players_[player].actions.bind(a, c, replace);
@@ -326,7 +358,15 @@ private:
         std::string rumble_mode = "auto"; // [playerN] rumble
         float steering_curve = 1.0f, wheel_steering_curve = 1.0f; // [playerN]
         float steering_deadzone = kStickDeadzone, wheel_steering_deadzone = 0.0f; // [playerN]
+        float clutch_engaged = 0.0f, clutch_grip = 1.0f;                          // [playerN]
+        MouseSteering mouse_steering = MouseSteering::Off; // [playerN] mouse_steering
+        float mouse_width = 0.5f;                          // [playerN] mouse_steering_width
+        Profile mouse;                                     // its race bindings (refresh)
+        std::vector<float> mouse_ramps;                    // parallel to them
         SDL_JoystickID device = 0; // 0 = none
+        // Auto's device as a tag: it is theirs again when it comes back after dropping out, also
+        // when another took its place meanwhile (assign_devices).
+        std::string auto_device;
         DeviceKind kind = DeviceKind::Keyboard; // of `device` (assign_devices)
         PlayerBindings bindings;
         Profile menu, race; // in use: both sets for `kind` together (refresh)
@@ -343,6 +383,7 @@ private:
         ActionBindings actions;
         u8 actions_held = 0, actions_pressed = 0; // bit (1 << PadAction)
         std::array<std::vector<bool>, kPadActionCount> chord_down; // per chord, last update()
+        std::vector<InputSource> chord_taken; // inputs of chords down, kept off the pads until let go
         ForceFeedbackState ffb;
         double ffb_age = 1e9; // seconds since set_force_feedback()
     };
@@ -376,11 +417,15 @@ private:
     void evaluate_profile(const Player& p, const Device* dev, bool keyboard, const Profile& prof,
                           std::vector<float>& ramps, PadState& out, double dt, bool race = false) const;
     void evaluate_any_device(double dt); // any_device_pad()
+    // The chords (actions_held / actions_pressed) and the inputs they take (chord_taken), from the
+    // sources as they are: before evaluate(), which leaves the taken inputs out.
     void evaluate_actions(Player& p, bool keyboard);
+    bool chord_takes(const Player& p, const InputSource& source) const;
     // A chord capture's new input (from an event or a moved axis), if it fits the chord.
     void add_chord_input(const InputSource& s);
     void update_chord_capture();
     void update_tilt(Player& p, const Device* dev, double dt);
+    void update_mouse(); // mouse_axis_: where the cursor is in the focused window
     // SDL trigger axis bound to a pedal (Square the brake, Cross the throttle), or -1.
     int pedal_trigger(const Player& p, PadButton pedal) const;
     void vibrate_phone(float strength);       // 0 stops it
@@ -397,6 +442,7 @@ private:
     double time_ = 0;
     bool phone_vibration_ = false;
     bool background_ = false;      // [input] background
+    std::optional<float> mouse_axis_[2]; // the `mouse.x` / `mouse.y` sources; none without the window's focus
     bool xbox_rawinput_ = true;    // [input] xbox_driver
     bool background_held_ = false; // hold_background()
     Uint64 rumble_resend_at_ = 0;  // SDL_GetTicks() of window_focus_gained's second round (0: none)
@@ -409,6 +455,7 @@ private:
     std::vector<bool> key_latch_;
 
     bool capturing_ = false;
+    bool last_input_key_ = false; // last_input_was_key
     bool chord_capture_ = false; // capturing_ is on for a chord (begin_chord_capture)
     std::vector<InputSource> chord_inputs_;
     std::optional<Chord> captured_chord_;

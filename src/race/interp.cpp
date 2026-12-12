@@ -66,9 +66,12 @@ double FramePacer::step(double frame_dt) {
     if (short_ >= 2) spread_ = 1;
     if (locked_ ? spread_ > 0.4 : spread_ < 0.15) locked_ = !locked_;
     // Either way back to the clock (or locked, to the period's steps) by a tenth a frame.
-    const double out = locked_ ? paced + (behind_ - owed_before) * 0.1 : frame_dt + behind_ * 0.1;
+    // Never a step back: a reading that comes in early while the steps are ahead (a frame back
+    // at once after a late one) would give one, and time running backwards turns released ramped
+    // keys into a press (a stray Cross in the menus). The step it owes stays in behind_.
+    const double out = std::max(0.0, locked_ ? paced + (behind_ - owed_before) * 0.1 : frame_dt + behind_ * 0.1);
     behind_ += frame_dt - out;
-    if (std::fabs(behind_) > 0.25) return out + std::exchange(behind_, 0.0);
+    if (std::fabs(behind_) > 0.25) return std::max(0.0, out + std::exchange(behind_, 0.0));
     return out;
 }
 
@@ -127,6 +130,11 @@ sim::VehicleState interpolate(const sim::VehicleState& a, const sim::VehicleStat
     r.throttle = lerp(a.throttle, b.throttle, t);
     r.speed_kmh = lerp(a.speed_kmh, b.speed_kmh, t);
     r.steer = lerp(a.steer, b.steer, t);
+    // A special car's look: its wing and tail between the steps, its lamps' fade within one class; the rest is b's.
+    r.special.wing = lerp(a.special.wing, b.special.wing, t);
+    r.special.lean = lerp(a.special.lean, b.special.lean, t);
+    r.special.nod = lerp(a.special.nod, b.special.nod, t);
+    if (a.special.lamp == b.special.lamp) r.special.lamp_weight = lerp(a.special.lamp_weight, b.special.lamp_weight, t);
     for (size_t i = 0; i < r.wheels.size(); ++i) {
         const sim::WheelState &wa = a.wheels[i], &wb = b.wheels[i];
         sim::WheelState& w = r.wheels[i];

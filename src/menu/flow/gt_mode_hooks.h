@@ -113,10 +113,17 @@ struct GtModeHooks {
     std::function<void(const std::string& page, const std::string& game, const std::string& car_class,
                        std::vector<std::string>& entries)>
         arcade_entries;
-    // GT Mode map (page "map", a map button list): the direction keys move a pointer
+    // GT Mode map (page "map", a MapButtonList): the direction keys move a pointer
     // between the buildings instead of the list order; called every tick with the
     // keys held (the controller does not see the directions on that page).
     std::function<void(MenuController& ctl, MenuKeys held)> map_input;
+    // Ours: the keys newly pressed on a GT Mode page, before the page takes them (the Expert panel's Select).
+    std::function<void(MenuController& ctl, MenuKeys pressed)> page_keys;
+    // Ours: the Expert panel asked for the Expert settings since the last call.
+    std::function<bool()> take_expert_settings;
+    // Ours: arcade Single Race's Expert panel line for its class page (`dirt`: a dirt course, whose field stays the
+    // event's); empty while Expert mode is off or no game is loaded.
+    std::function<std::string(bool dirt)> arcade_expert_line;
     // Arcade picker entry art filled by the game (moving with the entry): hidden
     // elements to draw and their text ("" = the element's own), e.g. the course's
     // area badge, dirt / tarmac badge and length.
@@ -174,5 +181,9 @@ const GtModeWidgetDrawer& gt_mode_widget_drawer();
 using GtModeWidgetRelease = std::function<void(App& app)>;
 void set_gt_mode_widget_release(GtModeWidgetRelease f);
 const GtModeWidgetRelease& gt_mode_widget_release();
+// Called after each menu frame is drawn: frees what the widget drawer kept for models no page
+// drew lately (a presentation's prize after it closes, the 3D views and targets after a car page).
+void set_gt_mode_widget_trim(GtModeWidgetRelease f);
+const GtModeWidgetRelease& gt_mode_widget_trim();
 
 } // namespace gt3r::menu::flow

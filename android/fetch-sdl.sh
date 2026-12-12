@@ -5,7 +5,7 @@
 #                               (third_party/SDL-xr; SDL_GPU's OpenXR support, docs/dev/VR.md)
 set -e
 cd "$(dirname "$0")"
-TAG=release-3.4.12
+TAG=release-3.4.22
 # Keep in step with GT3R_SDL_TAG for GT3R_XR in cmake/Dependencies.cmake.
 XR_COMMIT=c17963b8ff64ebd51cbc0bac7389dd48a57c1786
 if [ "$1" = "--xr" ]; then
@@ -18,4 +18,8 @@ if [ "$1" = "--xr" ]; then
 fi
 if [ ! -d third_party/SDL ]; then
   git clone --depth 1 --branch "$TAG" https://github.com/libsdl-org/SDL.git third_party/SDL
+fi
+# SDL's Vulkan device with a pipeline cache file (sdl-pipeline-cache.patch, GpuOptions::pipeline_cache).
+if ! git -C third_party/SDL apply --reverse --check ../../sdl-pipeline-cache.patch 2>/dev/null; then
+  git -C third_party/SDL apply ../../sdl-pipeline-cache.patch
 fi

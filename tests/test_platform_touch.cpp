@@ -3,6 +3,9 @@
 
 #include "test_framework.h"
 
+#include "app/menu_widgets.h"
+#include "app/screen_touch_overlay.h"
+#include "app/ui.h"
 #include "base/config.h"
 #include "input/input_manager.h"
 #include "input/touch_controls.h"
@@ -11,6 +14,7 @@
 
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_init.h>
+#include <SDL3/SDL_render.h>
 #include <SDL3/SDL_joystick.h>
 #include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_video.h>
@@ -186,6 +190,160 @@ TEST(touch_slide_between_pedals) {
     CHECK(t.pad().buttons == 0);
 }
 
+// The app's extra button (set_extra_button): none by default; once set, above shift down, clear of
+// the other controls at every size, and held it holds that extra control on player 1's pads.
+TEST(touch_extra_button) {
+    TouchControls t = driving();
+    const auto extra_widget = [](const TouchControls& c) -> const Widget* {
+        for (const Widget& w : c.widgets())
+            if (std::string_view(w.key) == "drive.extra") return &w;
+        return nullptr;
+    };
+    CHECK(!extra_widget(t) && t.extra_button() == -1);
+    const size_t before = t.widgets().size();
+    t.set_extra_button(2, "X");
+    CHECK(t.widgets().size() == before + 1 && t.extra_button() == 2);
+    const Widget ex = *extra_widget(t);
+    const Widget down = *find_widget(t, Widget::Kind::Button, PadButton::L2);
+    CHECK(ex.extra == 2 && ex.label == "X" && !ex.hidden);
+    CHECK(ex.x == down.x && ex.y + ex.w * 1.2f < down.y - down.w * 1.2f); // above shift down, the touch areas apart
+    for (float size : {0.6f, 1.0f, 1.4f, 1.6f}) {
+        TouchConfig cfg;
+        cfg.size = size;
+        TouchControls z = driving(cfg);
+        z.set_extra_button(2, "X");
+        const Widget e = *extra_widget(z);
+        CHECK(e.y - e.w >= 14);
+        for (const Widget& w : z.widgets()) {
+            if (w.kind == Widget::Kind::Steering || &w == extra_widget(z)) continue;
+            const float hr = e.w * 1.2f;
+            if (w.shape == Widget::Shape::Circle) CHECK(std::hypot(w.x - e.x, w.y - e.y) > hr + w.w * 1.2f);
+            else CHECK(e.y + hr < w.y || e.x + hr < w.x || e.x - hr > w.x + w.w || e.y - hr > w.y + w.h);
+        }
+    }
+
+    CHECK(t.finger_down(1, ex.x, ex.y, 1.0f));
+    t.update(0.016, 0);
+    CHECK(t.pad().extra_down(2) && !t.pad().extra_down(0) && t.pad().buttons == 0);
+    InputManager input;
+    input.set_overlay(0, t.pad());
+    input.update(0.016);
+    CHECK(input.race_pad(0).extra_down(2) && input.pad(0).extra_down(2));
+    // Taken away while held: the finger keeps nothing, and the pad holds nothing.
+    t.set_extra_button(-1, "");
+    t.update(0.016, 0);
+    CHECK(!extra_widget(t) && t.pad().extra == 0 && t.widgets().size() == before);
+    // Its placement is kept in config.ini like the rest.
+    TouchConfig cfg = TouchConfig::load(IniDocument::parse("[touch]\ndrive.extra = hidden\n"));
+    CHECK(cfg.hidden("drive.extra"));
+    IniDocument ini;
+    cfg.save(ini);
+    CHECK(ini.get("touch", "drive.extra") == std::optional<std::string>("hidden"));
+}
+
+// The ghost's and the racing line's buttons (set_switches): each there only when asked for, over the steering, the
+// line's above the ghost's and one alone in the upper place, on the screen and clear of the other controls' touch areas at every size, hand, screen and
+// way to steer; the area left for the race display is the same with them.
+TEST(touch_ghost_and_line_buttons) {
+    const auto by_key = [](const TouchControls& c, std::string_view key) -> const Widget* {
+        for (const Widget& w : c.widgets())
+            if (key == w.key) return &w;
+        return nullptr;
+    };
+    for (float size : {0.6f, 1.0f, 1.3f, 1.6f})
+        for (bool left_handed : {false, true})
+            for (bool drag : {false, true})
+                for (float side : {0.0f, 70.0f})
+                    for (int extra : {-1, 0}) {
+                        TouchConfig cfg;
+                        cfg.size = size, cfg.left_handed = left_handed;
+                        cfg.steering = drag ? TouchConfig::Steering::Drag : TouchConfig::Steering::Buttons;
+                        TouchControls t = driving(cfg);
+                        t.set_screen(-side, 0, 640 + side, 360);
+                        t.set_extra_button(extra, "X");
+                        t.note_touch();
+                        CHECK(!by_key(t, "drive.ghost") && !by_key(t, "drive.line"));
+                        const TouchRect area = t.safe_area();
+                        t.set_switches({.ghost = true});
+                        CHECK(by_key(t, "drive.ghost") && !by_key(t, "drive.line"));
+                        const Widget alone = *by_key(t, "drive.ghost");
+                        t.set_switches({.ghost = true, .line = true});
+                        const TouchRect with = t.safe_area();
+                        CHECK(with.x == area.x && with.y == area.y && with.w == area.w && with.h == area.h);
+                        const Widget *g = by_key(t, "drive.ghost"), *l = by_key(t, "drive.line");
+                        CHECK(g && l);
+                        if (!g || !l) continue;
+                        CHECK(l->x == g->x && l->y < g->y && (left_handed ? l->x > 480 : l->x < 160));
+                        CHECK(alone.x == l->x && alone.y == l->y);
+                        for (const Widget* b : {g, l}) {
+                            const float hr = b->w * 1.2f;
+                            CHECK(b->x - b->w >= -side && b->x + b->w <= 640 + side && b->y - b->w >= 0);
+                            for (const Widget& w : t.widgets()) {
+                                if (w.kind == Widget::Kind::Steering || &w == b) continue;
+                                if (w.shape == Widget::Shape::Circle) CHECK(std::hypot(w.x - b->x, w.y - b->y) > hr + w.w * 1.2f);
+                                else CHECK(b->y + hr <= w.y || b->y - hr >= w.y + w.h || b->x + hr <= w.x || b->x - hr >= w.x + w.w);
+                            }
+                        }
+                    }
+
+    // Pressed once a tap, and nothing on the pad. A finger sliding onto one presses nothing.
+    TouchControls t = driving();
+    t.set_switches({.ghost = true, .line = true});
+    const Widget ghost = *by_key(t, "drive.ghost"), line = *by_key(t, "drive.line");
+    CHECK(t.finger_down(1, ghost.x, ghost.y, 1.0f));
+    t.finger_up(1);
+    t.update(0.016, 0);
+    CHECK(t.action_pressed(TouchAction::Ghost) && !t.action_pressed(TouchAction::Line) && t.pad().buttons == 0);
+    t.update(0.016, 0);
+    CHECK(!t.action_pressed(TouchAction::Ghost));
+    const Widget gas = *find_widget(t, Widget::Kind::Pedal, PadButton::Cross);
+    CHECK(t.finger_down(1, gas.x + 5, gas.y + 5, 1.0f));
+    t.finger_move(1, ghost.x, ghost.y, 1.0f);
+    t.update(0.016, 0);
+    CHECK(!t.action_held(TouchAction::Ghost) && t.pad().down(PadButton::Cross));
+
+    // Gray while what it switches is hidden, with the finger that switched it still on it.
+    CHECK(!by_key(t, "drive.ghost")->off && !by_key(t, "drive.line")->off);
+    CHECK(t.finger_down(3, ghost.x, ghost.y, 1.0f));
+    t.update(0.016, 0);
+    t.set_switches({.ghost = true, .line = true, .ghost_off = true});
+    t.update(0.016, 0);
+    CHECK(by_key(t, "drive.ghost")->off && !by_key(t, "drive.line")->off);
+    CHECK(t.action_held(TouchAction::Ghost) && !t.action_pressed(TouchAction::Ghost)); // (not pressed again)
+    t.finger_up(3);
+
+    // Buttons that come and go leave the other fingers on theirs; one on the button that went holds nothing.
+    t.set_extra_button(2, "X");
+    CHECK(t.finger_down(2, line.x, line.y, 1.0f));
+    t.set_switches({.line = true});
+    t.set_extra_button(-1, "");
+    t.update(0.016, 0);
+    CHECK(t.pad().down(PadButton::Cross) && t.action_held(TouchAction::Line));
+    t.set_switches({});
+    t.update(0.016, 0);
+    CHECK(t.pad().down(PadButton::Cross) && !t.action_held(TouchAction::Line));
+}
+
+// The layout editor places each on its own, left-handed too, and config.ini keeps it.
+TEST(touch_ghost_and_line_placement) {
+    for (bool left_handed : {false, true}) {
+        TouchConfig cfg;
+        cfg.left_handed = left_handed;
+        TouchControls t = driving(cfg);
+        t.set_switches({.ghost = true, .line = true});
+        const TouchRect line = t.group_bounds("drive.line");
+        cfg.set_placement("drive.ghost", t.placement_at("drive.ghost", 250, 150));
+        IniDocument ini;
+        cfg.save(ini);
+        t.configure(TouchConfig::load(ini));
+        const TouchRect g = t.group_bounds("drive.ghost"), l = t.group_bounds("drive.line");
+        CHECK(std::fabs(g.x + g.w / 2 - 250) <= 1 && std::fabs(g.y + g.h / 2 - 150) <= 1);
+        CHECK(l.x == line.x && l.y == line.y);
+    }
+    const TouchConfig cfg = TouchConfig::load(IniDocument::parse("[touch]\ndrive.ghost = hidden\n"));
+    CHECK(cfg.hidden("drive.ghost") && !cfg.hidden("drive.line"));
+}
+
 // Reverse: GT3's back input (Triangle, held) on its own button above shift up, away from the thumb
 // on the pedals. A finger put down on it reverses; one sliding onto it never does, and one on it can
 // slide onto the pedals.
@@ -215,7 +373,7 @@ TEST(touch_reverse_button) {
         for (const Widget& w : z.widgets()) {
             if (w.kind == Widget::Kind::Steering || w.button == PadButton::Triangle) continue;
             if (w.shape == Widget::Shape::Circle) CHECK(std::hypot(w.x - rz.x, w.y - rz.y) > hr + w.w * 1.2f);
-            else CHECK(rz.y + hr < w.y || rz.x + hr < w.x); // above or left of the pedals
+            else CHECK(rz.y + hr < w.y || rz.x + hr < w.x || rz.x - hr > w.x + w.w); // above, left or right of it
         }
     }
 
@@ -264,8 +422,59 @@ TEST(touch_reverse_button) {
     CHECK(ini.get("touch", "drive.reverse") == std::optional<std::string>("hidden"));
 }
 
+// Look back: L1 held (race::look_back_held) on its own button in the top row, right of the camera (left of the song
+// buttons' places at the largest sizes), its touch area clear of every other control's (the song buttons, the ghost and
+// the racing line shown too). Player 1's race pad gets it in either race layout, and the race looks back while it is held.
+TEST(touch_look_back_button) {
+    TouchControls t = driving();
+    t.note_touch();
+    const Widget look = *find_widget(t, Widget::Kind::Button, PadButton::L1);
+    const Widget cam = *find_widget(t, Widget::Kind::Button, PadButton::R1);
+    CHECK(std::string_view(look.key) == "drive.look" && !look.hidden);
+    CHECK(look.y == cam.y && look.x - look.w * 1.2f > cam.x + cam.w * 1.2f);
+    for (float size : {0.6f, 1.0f, 1.4f, 1.6f}) { // inside the screen and clear of every other control's touch area
+        TouchConfig cfg;
+        cfg.size = size;
+        cfg.set_placement("drive.music", TouchPlacement::parse("shown"));
+        TouchControls z = driving(cfg);
+        z.set_switches({.ghost = true, .line = true});
+        const Widget lz = *find_widget(z, Widget::Kind::Button, PadButton::L1);
+        const float hr = lz.w * 1.2f;
+        CHECK(lz.y - lz.w >= 0 && lz.x + lz.w <= 640);
+        for (const Widget& w : z.widgets()) {
+            if (w.kind == Widget::Kind::Steering || w.button == PadButton::L1) continue;
+            if (w.shape == Widget::Shape::Circle) CHECK(std::hypot(w.x - lz.x, w.y - lz.y) > hr + w.w * 1.2f);
+            else CHECK(lz.y + hr < w.y || lz.x + hr < w.x || lz.x - hr > w.x + w.w);
+        }
+    }
+    CHECK(t.finger_down(1, look.x, look.y, 1.0f));
+    t.update(0.016, 0);
+    CHECK(t.pad().down(PadButton::L1) && t.pad().buttons == (1u << unsigned(PadButton::L1)));
+    for (const char* layout : {"modern", "gt3"}) {
+        InputManager input;
+        input.set_race_layout(0, layout);
+        input.set_overlay(0, t.pad());
+        input.update(0.016);
+        CHECK(race::look_back_held(input.race_pad(0), input.race_uses_menu_pad(0)));
+    }
+    t.finger_up(1);
+    t.update(0.016, 0);
+    CHECK(t.pad().buttons == 0);
+
+    // A layout key of its own: hidden in the editor, it takes no touches.
+    TouchConfig cfg = TouchConfig::load(IniDocument::parse("[touch]\ndrive.look = hidden\n"));
+    CHECK(cfg.hidden("drive.look"));
+    TouchControls h = driving(cfg);
+    h.note_touch();
+    CHECK(find_widget(h, Widget::Kind::Button, PadButton::L1)->hidden);
+    h.finger_down(2, look.x, look.y, 1.0f);
+    h.update(0.016, 0);
+    CHECK(!h.pad().down(PadButton::L1));
+}
+
 TEST(touch_drag_steering_and_multitouch) {
     TouchConfig cfg;
+    cfg.steering = TouchConfig::Steering::Drag;
     TouchControls t = driving(cfg);
     const Widget gas = *find_widget(t, Widget::Kind::Pedal, PadButton::Cross);
     const float range = cfg.steer_range * 640.0f;
@@ -295,7 +504,9 @@ TEST(touch_drag_steering_and_multitouch) {
 // screen), never in the menu layout, and [touch] look = off turns it off.
 TEST(touch_look_around) {
     constexpr float kRange = TouchControls::kLookRange;
-    TouchControls t = driving();
+    TouchConfig drag;
+    drag.steering = TouchConfig::Steering::Drag;
+    TouchControls t = driving(drag);
     // Between the steering zone and the pedals: open screen.
     CHECK(t.opens_look(400, 200));
     CHECK(t.finger_down(1, 400, 200, 1.0f));
@@ -469,8 +680,98 @@ TEST(touch_menu_dpad_and_face_buttons) {
     CHECK(!t.finger_down(3, 320, 180, 1.0f));
 }
 
+// A footer action ("back" at the bottom right) under the menu layout's Cross, as on 16:9 screens: a finger on the
+// button is the screen's, a finger on the rest of the Cross still the Cross.
+TEST(touch_footer_action_before_controls) {
+    SDL_Surface* surface = SDL_CreateSurface(Ui::kWidth, Ui::kHeight, SDL_PIXELFORMAT_RGBA32);
+    SDL_Renderer* renderer = surface ? SDL_CreateSoftwareRenderer(surface) : nullptr;
+    CHECK(renderer != nullptr);
+    if (!renderer) return;
+    TouchOverlay overlay;
+    overlay.controls().set_layout(TouchLayout::Menu);
+    overlay.controls().finger_down(9, 320, 180, 1.0f); // shown from the first touch on
+    overlay.controls().finger_up(9);
+    const Widget cross = *find_widget(overlay.controls(), Widget::Kind::Button, PadButton::Cross);
+    std::vector<UiRect> first;
+    UiRect back{};
+    {
+        Ui ui(renderer);
+        ui.clear();
+        HitList hits;
+        footer_actions(ui, "", {{"Triangle: back", 1}}, hits, 7, PointerInput{});
+        first = ui.touch_first();
+        CHECK(first.size() == 1);
+        if (first.empty()) return;
+        back = first[0];
+        ui.clear();
+        CHECK(ui.touch_first().empty()); // kept for one frame
+    }
+    // A point of the button inside the Cross's touch zone (larger than the circle drawn).
+    const float r = cross.w; // (a circle: w is its radius)
+    float px = -1, py = -1;
+    for (float y = back.y; y < back.y + back.h && px < 0; y += 0.5f)
+        for (float x = back.x; x < back.x + back.w; x += 0.5f)
+            if (overlay.controls().hit(x, y)) {
+                px = x, py = y;
+                break;
+            }
+    CHECK(px >= 0); // they overlap on the 640x360 game area
+    auto finger = [&](u64 id, float x, float y) {
+        SDL_Event e{};
+        e.type = SDL_EVENT_FINGER_DOWN;
+        e.tfinger.touchID = 1;
+        e.tfinger.fingerID = id;
+        e.tfinger.x = x, e.tfinger.y = y, e.tfinger.pressure = 1;
+        return overlay.event(e, first);
+    };
+    auto mouse = [&](float x, float y) {
+        SDL_Event e{};
+        e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        e.button.which = SDL_TOUCH_MOUSEID;
+        e.button.button = SDL_BUTTON_LEFT;
+        e.button.x = x, e.button.y = y;
+        return overlay.event(e, first);
+    };
+    if (px >= 0) {
+        CHECK(!finger(1, px, py)); // the screen's
+        CHECK(!mouse(px, py));     // its click reaches the screen
+        CHECK(!overlay.controls().pad().down(PadButton::Cross));
+    }
+    CHECK(finger(2, cross.x, cross.y - r * 0.8f)); // the Cross above the footer
+    CHECK(mouse(cross.x, cross.y - r * 0.8f));
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroySurface(surface);
+}
+
+// A page that never reads L1 / R1 / SELECT / START leaves the menu layout's top row out; its lists end above the
+// d-pad and face buttons while they show, and run to the bottom while they are hidden.
+TEST(touch_menu_top_row_and_list_rows) {
+    TouchOverlay overlay;
+    TouchControls& t = overlay.controls();
+    t.set_layout(TouchLayout::Menu);
+    CHECK(find_widget(t, Widget::Kind::Button, PadButton::L1) != nullptr);
+    CHECK(overlay.fit_rows(4, 636, 26, 12, 24) == 24); // hidden until touched: every row
+    t.finger_down(9, 320, 180, 1.0f);
+    t.finger_up(9);
+    const Widget l1 = *find_widget(t, Widget::Kind::Button, PadButton::L1);
+    CHECK(t.hit(l1.x + l1.w / 2, l1.y + l1.h / 2));
+    t.set_menu_top_row(false);
+    CHECK(find_widget(t, Widget::Kind::Button, PadButton::L1) == nullptr);
+    CHECK(find_widget(t, Widget::Kind::Button, PadButton::Start) == nullptr);
+    CHECK(find_widget(t, Widget::Kind::Button, PadButton::Cross) != nullptr);
+    CHECK(!t.hit(l1.x + l1.w / 2, l1.y + l1.h / 2));
+    const Widget pad = *find_widget(t, Widget::Kind::DPad);
+    const int rows = overlay.fit_rows(4, 636, 26, 12, 24);
+    CHECK(rows < 24 && rows > 10);
+    CHECK(26 + rows * 12.0f <= pad.y); // the last row ends above the d-pad
+    CHECK(overlay.fit_rows(250, 400, 26, 12, 24) == 24); // a column between the controls keeps them all
+    t.set_menu_top_row(true);
+    CHECK(find_widget(t, Widget::Kind::Button, PadButton::L1) != nullptr);
+}
+
 TEST(touch_left_handed_mirrors) {
     TouchConfig cfg;
+    cfg.steering = TouchConfig::Steering::Drag;
     cfg.left_handed = true;
     TouchControls t = driving(cfg);
     const Widget* gas = find_widget(t, Widget::Kind::Pedal, PadButton::Cross);
@@ -499,7 +800,7 @@ TEST(touch_config_roundtrip) {
     CHECK(std::fabs(d.size - 1.2f) < 1e-3f && std::fabs(d.opacity - 0.8f) < 1e-3f);
     CHECK(std::fabs(d.tilt_range - 30.0f) < 1e-3f && std::fabs(TouchConfig{}.tilt_range - 45.0f) < 1e-6f);
     TouchConfig def = TouchConfig::load(IniDocument{});
-    CHECK(def.mode == TouchConfig::Mode::Auto && def.steering == TouchConfig::Steering::Drag);
+    CHECK(def.mode == TouchConfig::Mode::Auto && def.steering == TouchConfig::Steering::Buttons);
 }
 
 TEST(touch_overlay_merges_into_player_pad) {
@@ -659,6 +960,8 @@ TEST(input_auto_prefers_a_wheel) {
     CHECK(pick_auto_device({R::Gamepad, R::Gamepad}) == 0);
     CHECK(pick_auto_device({R::Other}) == 0); // nothing better: still a controller
     CHECK(pick_auto_device({}) == -1);
+    CHECK(pick_auto_device({R::Gamepad, R::Gamepad}, 1) == 1); // the player's own pad, back after it dropped out
+    CHECK(pick_auto_device({R::Wheel, R::Gamepad}, 1) == 0); // a wheel still takes over
     CHECK(device_kind_preset(DeviceKind::Pad) == pad_preset() && device_kind_preset(DeviceKind::Wheel) == "wheel" &&
           device_kind_preset(DeviceKind::Keyboard) == "keyboard");
     // The kind: only a wheel SDL knows (or the 0.3 wheel the player named) gets the wheel layout;
@@ -889,6 +1192,26 @@ TEST(input_look_around_controls) {
     CHECK((sources(g.set(Pad, true, Ctl), l1) == V{src("pad.leftshoulder"), src("pad.rightstick")}));
     CHECK((sources(g.set(Pad, true, Keys), l1) == V{src("key.Q"), src("key.G")}));
     CHECK(sources(g.set(Pad, true, Ctl), r3).empty() && sources(g.set(Pad, true, Keys), r3).empty());
+    // An app's own copy (set_menu_race_copy): here R1's inputs move to Down and Select's are dropped;
+    // an empty one puts GT3's back.
+    set_menu_race_copy([](const Binding& m) -> std::vector<Binding> {
+        if (m.target.kind == PadTarget::Kind::Button && m.target.button == PadButton::Select) return {};
+        Binding b = m;
+        if (b.target.kind == PadTarget::Kind::Button && b.target.button == PadButton::R1) b.target.button = PadButton::Down;
+        return {b};
+    });
+    PlayerBindings a;
+    a.set_race_layout(Pad, "gt3");
+    CHECK(a.bind(Pad, true, target("Cross"), src("pad.east"), true));
+    const PadTarget r1 = target("R1"), sel = target("Select"), dn = target("Down");
+    CHECK(sources(a.set(Pad, true, Ctl), r1).empty() && sources(a.set(Pad, true, Ctl), sel).empty());
+    CHECK((sources(a.set(Pad, true, Ctl), dn) == V{src("pad.dpdown"), src("pad.rightshoulder")}));
+    CHECK((sources(a.set(Pad, true, Ctl), r3) == sources(a.set(Pad, false, Ctl), r3))); // (R3 as it is, not on L1)
+    set_menu_race_copy({});
+    PlayerBindings h;
+    h.set_race_layout(Pad, "gt3");
+    CHECK(h.bind(Pad, true, target("Cross"), src("pad.east"), true));
+    CHECK(sources(h.set(Pad, true, Ctl), r3).empty());
 }
 
 // The back paddles shift by default (right up, left down) in both race layouts: the modern one
@@ -1137,6 +1460,51 @@ TEST(input_wheel_adopts_joystick_sets) {
     CHECK(line(set_up.set(DeviceKind::Wheel, true, BindingSet::Controller), "LX") == "joy.axis3");
 }
 
+// A controller that drops out and comes back (a bad USB connection) is its player's again under Auto,
+// though another gamepad (a second pad, a virtual one) took its place meanwhile.
+TEST(input_auto_returns_to_own_pad) {
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) SKIP("no SDL gamepad subsystem");
+    int real = 0;
+    SDL_free(SDL_GetJoysticks(&real));
+    if (real) {
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+        SKIP("a real controller is connected");
+    }
+    auto attach = [](const char* name) {
+        SDL_VirtualJoystickDesc desc;
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        desc.name = name;
+        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        return SDL_AttachVirtualJoystick(&desc);
+    };
+    SDL_JoystickID own = attach("Own Pad");
+    const SDL_JoystickID other = attach("Other Pad");
+    CHECK(own && other);
+    {
+        InputManager in;
+        auto events = [&] {
+            SDL_UpdateJoysticks();
+            for (SDL_Event e; SDL_PollEvent(&e);) in.handle_event(e);
+        };
+        auto pad_of = [&](int player) { return in.gamepad(player) ? SDL_GetGamepadID(in.gamepad(player)) : 0; };
+        events();
+        CHECK(pad_of(0) == own && pad_of(1) == other);
+        for (int i = 0; i < 2; ++i) { // and again the next time
+            SDL_DetachVirtualJoystick(own);
+            events();
+            CHECK(pad_of(0) == other && pad_of(1) == 0);
+            own = attach("Own Pad");
+            events();
+            CHECK(pad_of(0) == own && pad_of(1) == other);
+        }
+    }
+    SDL_DetachVirtualJoystick(own);
+    SDL_DetachVirtualJoystick(other);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
 // The race's steering dead zone, on SDL's virtual joystick (a device with no type: read as a stick,
 // as a wheel without force feedback SDL doesn't list would be): the setting takes the place of the
 // bindings' own on Steer and its halves in races and nowhere else, and a wheel keeps its own.
@@ -1344,6 +1712,64 @@ TEST(input_virtual_wheel_pedals_and_steering_curve) {
         in.set_background(false);
         SDL_CloseJoystick(wheel);
     }
+    if (id) SDL_DetachVirtualJoystick(id);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
+// A controller's triggers on the race's accelerator and brake (the modern layout's) press from the
+// race's pedal threshold, as a wheel's pedals do: the first 12 % of their travel did nothing, then
+// the throttle jumped to 12 %. The menus and a shift on a trigger keep the 12 %.
+TEST(input_triggers_race_pedal_threshold) {
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) SKIP("no SDL gamepad subsystem");
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.name = "Trigger Pad";
+    desc.nbuttons = 1;
+    desc.button_mask = 1u << SDL_GAMEPAD_BUTTON_SOUTH;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1;
+    const SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
+    SDL_Joystick* pad = id ? SDL_OpenJoystick(id) : nullptr;
+    SDL_Gamepad* gp = id ? SDL_OpenGamepad(id) : nullptr;
+    CHECK(pad != nullptr && gp != nullptr);
+    if (pad && gp) {
+        InputManager in;
+        in.set_device_filter(0, desc.name);
+        in.set_background(true);
+        auto frame = [&] {
+            SDL_UpdateJoysticks();
+            for (SDL_Event e; SDL_PollEvent(&e);) in.handle_event(e);
+            in.update(1.0 / 60);
+        };
+        // A trigger at `t` (0..1) of its travel, as the gamepad reads it.
+        auto triggers = [&](float t) {
+            for (SDL_GamepadAxis a : {SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER}) {
+                Sint16 raw = -32768;
+                while (raw < 32767 && SDL_GetGamepadAxis(gp, a) < Sint16(t * 32767.0f)) {
+                    SDL_SetJoystickVirtualAxis(pad, a, raw = Sint16(std::min(32767, raw + 64)));
+                    SDL_UpdateJoysticks();
+                }
+            }
+        };
+        triggers(0.0f);
+        frame();
+        CHECK(in.kind(0) == DeviceKind::Pad);
+        CHECK(!in.race_pad(0).down(PadButton::Cross) && !in.race_pad(0).down(PadButton::Square));
+        triggers(0.05f); // 5 %: gas and brake, at their pressure
+        frame();
+        const PadState& race = in.race_pad(0);
+        CHECK(race.down(PadButton::Cross) && race.down(PadButton::Square));
+        CHECK(race.press(PadButton::Cross) >= 12 && race.press(PadButton::Cross) <= 14);
+        CHECK(race.press(PadButton::Square) >= 12 && race.press(PadButton::Square) <= 14);
+        CHECK(!in.pad(0).down(PadButton::L2) && !in.pad(0).down(PadButton::R2)); // the menus: not yet
+        triggers(0.2f);
+        frame();
+        CHECK(in.pad(0).down(PadButton::L2) && in.pad(0).down(PadButton::R2));
+        in.set_background(false);
+    }
+    if (gp) SDL_CloseGamepad(gp);
+    if (pad) SDL_CloseJoystick(pad);
     if (id) SDL_DetachVirtualJoystick(id);
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }
@@ -1714,7 +2140,9 @@ TEST(touch_tap_shorter_than_a_frame) {
 
 TEST(touch_controls_use_side_bars) {
     // 20:9 phone: the 16:9 game area leaves ~80 UI units on each side.
-    TouchControls t = driving();
+    TouchConfig drag;
+    drag.steering = TouchConfig::Steering::Drag;
+    TouchControls t = driving(drag);
     t.set_screen(-80, 0, 720, 360);
     const Widget gas = *find_widget(t, Widget::Kind::Pedal, PadButton::Cross);
     CHECK(gas.x + gas.w > 690); // anchored to the right edge of the screen
@@ -1757,7 +2185,9 @@ TEST(touch_controls_avoid_cutout_insets) {
 }
 
 TEST(touch_safe_area) {
-    TouchControls t = driving();
+    TouchConfig drag; // the drag zone
+    drag.steering = TouchConfig::Steering::Drag;
+    TouchControls t = driving(drag);
     TouchRect hidden = t.safe_area();
     CHECK(hidden.x == 0 && hidden.y == 0 && hidden.w == 640 && hidden.h == 360);
     t.note_touch();
@@ -1801,7 +2231,9 @@ TEST(touch_game_area_sizes) {
 }
 
 TEST(touch_control_bounds) {
-    TouchControls t = driving();
+    TouchConfig drag; // the drag zone
+    drag.steering = TouchConfig::Steering::Drag;
+    TouchControls t = driving(drag);
     CHECK(t.control_bounds().empty()); // hidden
     t.note_touch();
     const std::vector<TouchRect> b = t.control_bounds();
@@ -1930,11 +2362,12 @@ TEST(touch_placement_moves_and_resizes) {
     t.update(0.016, 0);
     CHECK(t.pad().down(PadButton::Cross));
     CHECK(t.pad().axis_f(PadAxis::LX) == 0.0f);
-    // Too big to fit where it was put: pushed back inside the margin.
+    // Too big to fit where it was put: pushed back onto the screen (a moved control may
+    // reach past the margin, right up to the edges).
     cfg.set_placement("drive.gas", TouchPlacement::parse("left 0 bottom 0 size 2"));
     TouchControls big = driving(cfg);
     const TouchRect g2 = big.group_bounds("drive.gas");
-    CHECK(g2.x >= 14 - 0.01f && g2.y + g2.h <= 346 + 0.01f);
+    CHECK(std::fabs(g2.x) < 0.01f && std::fabs(g2.y + g2.h - 360) < 0.01f);
 }
 
 TEST(touch_placement_follows_screen_edges) {
@@ -1967,12 +2400,36 @@ TEST(touch_placement_at_roundtrip) {
             const TouchRect b = t.group_bounds("drive.handbrake");
             CHECK(std::fabs(cx(b) - x) <= 0.5f && std::fabs(cy(b) - y) <= 0.5f);
         }
-        // Off the screen or under the cutout: kept inside the area the controls keep to.
+        // Off the screen: kept on it, right up to its corner (past the margin and the cutout).
         cfg.set_placement("drive.handbrake", t.placement_at("drive.handbrake", -200, 500));
         t.configure(cfg);
         const TouchRect b = t.group_bounds("drive.handbrake");
-        CHECK(b.x >= -70 + 15 - 0.5f && b.y + b.h <= 360 - 15 + 0.5f);
+        CHECK(std::fabs(b.x + 70) <= 0.5f && std::fabs(b.y + b.h - 360) <= 0.5f);
     }
+}
+
+TEST(touch_placement_reaches_cutout_edge) {
+    // Issue 468: a phone with a punch-hole camera on the left. The default layout keeps
+    // clear of the cutout's whole strip, but the player can drag the steering buttons (or
+    // any control) into it, up to the screen's edge, and the layout keeps them there.
+    TouchConfig cfg;
+    cfg.steering = TouchConfig::Steering::Buttons;
+    TouchControls t = driving(cfg);
+    t.set_screen(-70, 0, 710, 360);
+    t.set_insets(27, 11, 11, 11);
+    const TouchRect def = t.group_bounds("drive.steer");
+    CHECK(def.x >= -70 + 31 - 0.01f); // default: clear of the cutout
+    const TouchPlacement p = t.placement_at("drive.steer", -70 + def.w / 2, 360 - def.h / 2);
+    CHECK(p.ax == TouchPlacement::AnchorX::Left && p.x < def.w / 2); // centre nearer the edge than the area
+    cfg.set_placement("drive.steer", TouchPlacement::parse(p.to_string()));
+    t.configure(cfg);
+    const TouchRect b = t.group_bounds("drive.steer");
+    CHECK(std::fabs(b.x + 70) <= 0.5f && std::fabs(b.y + b.h - 360) <= 0.5f);
+    // The moved buttons still steer.
+    t.note_touch();
+    CHECK(t.finger_down(1, b.x + 2, b.y + b.h - 2, 1.0f));
+    t.update(0.016, 0);
+    CHECK(t.pad().down(PadButton::Left));
 }
 
 TEST(touch_placement_groups_and_hidden) {
@@ -2000,4 +2457,130 @@ TEST(touch_placement_groups_and_hidden) {
     CHECK(t.control_bounds().size() + 1 == t.widgets().size());            // all but the hidden one
     CHECK(!t.finger_down(1, sel.x + sel.w / 2, sel.y + sel.h / 2, 1.0f));
     CHECK(t.key_at(320, 200).empty());
+}
+
+// Photo mode's layout: the left stick, UP / DOWN, SAVE / BACK, no D-pad; the open screen's drag
+// and pinch (TouchGesture).
+TEST(touch_photo_layout) {
+    TouchControls t;
+    t.set_layout(TouchLayout::Photo);
+    CHECK(!find_widget(t, Widget::Kind::DPad));
+    const Widget stick = *find_widget(t, Widget::Kind::Stick);
+    CHECK(find_widget(t, Widget::Kind::Button, PadButton::L2) && find_widget(t, Widget::Kind::Button, PadButton::R2));
+    CHECK(find_widget(t, Widget::Kind::Button, PadButton::Cross) && find_widget(t, Widget::Kind::Button, PadButton::Circle));
+    // The stick: as far as the knob is pushed, out to the rim (up = the stick's up).
+    CHECK(t.finger_down(1, stick.x, stick.y, 1.0f));
+    t.finger_move(1, stick.x + stick.w * 0.5f, stick.y, 1.0f);
+    t.update(0.016, 0);
+    CHECK(std::fabs(t.pad().axis_fine(PadAxis::LX) - 0.5f) < 0.02f);
+    CHECK(std::fabs(t.pad().axis_fine(PadAxis::LY)) < 0.02f);
+    t.finger_move(1, stick.x, stick.y - stick.w * 3, 1.0f); // past the rim, and sliding off it
+    t.update(0.016, 0);
+    CHECK(std::fabs(t.pad().axis_fine(PadAxis::LY) + 1.0f) < 0.02f);
+    CHECK(t.widgets()[0].active);
+    t.finger_up(1);
+    t.update(0.016, 0);
+    CHECK(std::fabs(t.pad().axis_fine(PadAxis::LY)) < 0.02f);
+    // DOWN holds L2.
+    const Widget down = *find_widget(t, Widget::Kind::Button, PadButton::L2);
+    t.finger_down(2, down.x, down.y, 1.0f);
+    t.update(0.016, 0);
+    CHECK(t.pad().down(PadButton::L2) && !t.pad().down(PadButton::R2));
+    t.finger_up(2);
+    t.update(0.016, 0);
+    // One finger on the open screen drags, and takes the touch (nothing reaches the screen).
+    const float cx = 320, cy = 150;
+    CHECK(t.finger_down(3, cx, cy, 1.0f));
+    CHECK(t.hit(cx, cy));
+    t.finger_move(3, cx + 30, cy - 10, 1.0f);
+    t.update(0.016, 0);
+    TouchGesture g = t.take_gesture();
+    CHECK(std::fabs(g.drag_x - 30) < 1e-3f && std::fabs(g.drag_y + 10) < 1e-3f && g.pinch == 1);
+    CHECK(!t.take_gesture().any()); // (taken)
+    CHECK(std::fabs(t.pad().axis_fine(PadAxis::LX)) < 0.02f); // (no stick)
+    // A second finger: the pair pinches instead (spread to twice the distance).
+    CHECK(t.finger_down(4, cx + 30 + 40, cy - 10, 1.0f));
+    t.update(0.016, 0);
+    t.finger_move(4, cx + 30 + 80, cy - 10, 1.0f);
+    g = t.take_gesture();
+    CHECK(std::fabs(g.pinch - 2.0f) < 1e-3f && g.drag_x == 0);
+    t.finger_up(4);
+    t.update(0.016, 0);
+    t.finger_move(3, cx + 40, cy - 10, 1.0f); // one again: a drag
+    g = t.take_gesture();
+    CHECK(std::fabs(g.drag_x - 10) < 1e-3f && g.pinch == 1);
+}
+
+// Photo mode's touch: the crosshair's focus button in the game area's centre, the roll buttons
+// (held), MENU and the camera menu's rows (< and >) while it is shown.
+TEST(touch_photo_menu_focus_roll) {
+    TouchControls t;
+    t.set_game_area(640, 360);
+    t.set_layout(TouchLayout::Photo);
+    auto action = [&](TouchAction a) -> const Widget* {
+        for (const Widget& w : t.widgets())
+            if (w.kind == Widget::Kind::Action && w.action == a) return &w;
+        return nullptr;
+    };
+    const Widget* focus = action(TouchAction::Focus);
+    CHECK(focus && std::fabs(focus->x - 320) < 1e-3f && std::fabs(focus->y - 180) < 1e-3f);
+    t.finger_down(1, 320, 180, 1.0f);
+    t.update(0.016, 0);
+    CHECK(t.action_pressed(TouchAction::Focus));
+    CHECK(!t.take_gesture().any()); // (a tap on the crosshair is no aim)
+    t.finger_up(1);
+    t.update(0.016, 0);
+    const Widget roll = *action(TouchAction::RollLeft);
+    t.finger_down(2, roll.x, roll.y, 1.0f);
+    t.update(0.016, 0);
+    t.update(0.016, 0);
+    CHECK(t.action_held(TouchAction::RollLeft) && !t.action_pressed(TouchAction::RollLeft)); // (held: pressed once)
+    t.finger_up(2);
+    t.update(0.016, 0);
+    CHECK(!action(TouchAction::FollowNext)); // the menu hidden
+    t.set_photo_menu(true, {"Roadside", "1/60 s", "f/5.6", "16:9", "Landscape", "Off"});
+    const Widget* next = action(TouchAction::ShutterNext);
+    CHECK(next && action(TouchAction::FollowPrev) && action(TouchAction::ShutterPrev));
+    CHECK(action(TouchAction::AspectNext) && action(TouchAction::GridPrev) && action(TouchAction::ApertureNext) &&
+          action(TouchAction::OrientationPrev));
+    t.finger_down(3, next->x + next->w / 2, next->y + next->h / 2, 1.0f);
+    t.update(0.016, 0);
+    CHECK(t.action_pressed(TouchAction::ShutterNext));
+    t.set_photo_menu(true, {"Roadside", "1/30 s", "f/5.6", "16:9", "Landscape", "Off"}); // (a new value, the finger still on it)
+    t.update(0.016, 0);
+    CHECK(t.action_held(TouchAction::ShutterNext) && !t.action_pressed(TouchAction::ShutterNext));
+    t.set_photo_menu(false, {"Roadside", "1/30 s", "f/5.6", "16:9", "Landscape", "Off"}); // hidden under the finger: it lets go
+    t.update(0.016, 0);
+    CHECK(!t.action_held(TouchAction::ShutterNext));
+    CHECK(!action(TouchAction::ShutterNext));
+}
+
+TEST(touch_driving_top_row_apart) {
+    TouchControls t;
+    t.set_layout(TouchLayout::Driving);
+    const auto by_key = [&](std::string_view key) -> const Widget* {
+        for (const Widget& w : t.widgets())
+            if (key == w.key) return &w;
+        return nullptr;
+    };
+    const Widget* pause = by_key("drive.pause");
+    const Widget* cam = by_key("drive.camera");
+    CHECK(pause && cam);
+    if (!pause || !cam) return;
+    // Their touch areas (1.2 x the radius) are apart: a tap at the camera's near edge changes the view
+    // and never pauses.
+    CHECK(cam->x - cam->w * 1.2f > pause->x + pause->w * 1.2f);
+    const float edge = cam->x - cam->w * 1.2f + 0.5f;
+    CHECK(t.finger_down(1, edge, cam->y, 1.0f));
+    t.update(0.016, 0);
+    CHECK(t.pad().down(PadButton::R1) && !t.pad().down(PadButton::Start));
+    t.finger_up(1);
+    t.update(0.016, 0);
+    // A tap that misses the camera by a third of its radius (a finger's width off) still doesn't pause.
+    const float miss = cam->x - cam->w * 1.2f - cam->w / 3;
+    t.finger_down(2, miss, cam->y, 1.0f);
+    t.update(0.016, 0);
+    CHECK(!t.pad().down(PadButton::Start) && !t.pad().down(PadButton::R1));
+    t.finger_up(2);
+    t.update(0.016, 0);
 }

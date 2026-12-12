@@ -1,11 +1,11 @@
 #include "render/gpu_model.h"
 
 #include "base/log.h"
+#include "render/deferred_uploads.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <unordered_set>
 
 namespace gt3r::render {
 
@@ -28,6 +28,11 @@ namespace {
 // Meshes -> one vertex and one index list, per-mesh draw info; `lines`: wireframe edge lists.
 void assemble(const std::vector<scene::Mesh>& meshes, size_t texture_count, bool lines,
               std::vector<scene::Vertex>& vertices, std::vector<u32>& indices, std::vector<GpuModel::MeshInfo>& out) {
+    size_t total_verts = 0, total_idx = 0;
+    for (const scene::Mesh& m : meshes) total_verts += m.vertices.size(), total_idx += m.indices.size();
+    vertices.reserve(vertices.size() + total_verts);
+    indices.reserve(indices.size() + (lines ? total_idx * 2 : total_idx));
+    out.reserve(out.size() + meshes.size());
     for (const scene::Mesh& m : meshes) {
         GpuModel::MeshInfo info;
         info.transform = Mat4::from(m.transform);
@@ -86,13 +91,24 @@ void assemble(const std::vector<scene::Mesh>& meshes, size_t texture_count, bool
         // Unique edges for the wireframe view.
         info.line_first = u32(indices.size()) - info.index_offset;
         if (lines) {
-            std::unordered_set<u64> edges;
-            size_t tri_count = indices.size() - info.index_offset;
-            for (size_t i = info.index_offset; i < info.index_offset + tri_count; i += 3)
+            // The mesh's edges, each once, in the order the triangles first name them, through an open-addressing
+            // table (an unordered_set allocated a node per edge). A mesh has no more edges than indices, so the
+            // table, at least 1.5 slots per index, is never more than two thirds full.
+            const size_t index_count = indices.size() - info.index_offset;
+            int bits = 4;
+            while ((size_t(1) << bits) < index_count + index_count / 2 + 16) ++bits;
+            std::vector<u64> table(size_t(1) << bits, ~u64(0)); // ~0: empty (no edge joins vertex 0xFFFFFFFF to itself)
+            const size_t mask = table.size() - 1;
+            for (size_t i = info.index_offset; i < info.index_offset + index_count; i += 3)
                 for (int e = 0; e < 3; ++e) {
                     u32 a = indices[i + e], b = indices[i + (e + 1) % 3];
                     if (a > b) std::swap(a, b);
-                    if (edges.insert((u64(a) << 32) | b).second) indices.insert(indices.end(), {a, b});
+                    const u64 key = (u64(a) << 32) | b;
+                    size_t h = size_t((key * 0x9E3779B97F4A7C15ull) >> (64 - bits));
+                    while (table[h] != ~u64(0) && table[h] != key) h = (h + 1) & mask;
+                    if (table[h] == key) continue;
+                    table[h] = key;
+                    indices.insert(indices.end(), {a, b});
                 }
         }
         info.line_count = u32(indices.size()) - info.index_offset - info.line_first;
@@ -118,30 +134,64 @@ bool ensure_buffer(SDL_GPUDevice* device, SDL_GPUBufferUsageFlags usage, SDL_GPU
 
 } // namespace
 
-GpuModel::GpuModel(GpuContext& ctx, const scene::Model& model, bool keep_geometry)
+GpuModel::GpuModel(GpuContext& ctx, const scene::Model& model, bool keep_geometry, bool wireframe)
     : ctx_(&ctx), device_(ctx.device()), keep_(keep_geometry) {
     std::vector<scene::Vertex> vertices;
     std::vector<u32> indices;
-    assemble(model.meshes, model.textures.size(), true, vertices, indices, meshes_);
+    assemble(model.meshes, model.textures.size(), wireframe, vertices, indices, meshes_);
     index_nodes();
     vertex_count_ = vertices.size();
-    Uploader up(device_);
-    if (!vertices.empty() && !indices.empty()) {
-        vertices_ = up.buffer(SDL_GPU_BUFFERUSAGE_VERTEX, vertices.data(), u32(vertices.size() * sizeof(scene::Vertex)));
-        indices_ = up.buffer(SDL_GPU_BUFFERUSAGE_INDEX, indices.data(), u32(indices.size() * sizeof(u32)));
-    }
-    if (keep_) geometry_ = {std::move(vertices), std::move(indices)};
+    bool fits16 = !indices.empty();
+    for (const scene::Mesh& m : model.meshes)
+        if (m.vertices.size() > 65535) fits16 = false;
+    index16_ = fits16;
     for (const scene::Texture& t : model.textures) {
         TextureInfo ti;
         ti.clamp_u = t.clamp_u;
         ti.clamp_v = t.clamp_v;
         ti.no_mips = t.no_mips;
-        if (t.width && t.height && t.rgba.size() >= size_t(t.width) * t.height) {
-            ti.texture = ctx.acquire_texture(up, t.width, t.height, t.rgba.data());
-            ti.width = t.width, ti.height = t.height;
-        }
-        if (!ti.texture) LOG_WARN("Texture '%s' (%ux%u) not uploaded", t.name.c_str(), t.width, t.height);
         textures_.push_back(ti);
+    }
+    if (DeferredUploads* d = DeferredUploads::current()) { // (uploaded later, by run() on the GPU's thread)
+        if (keep_) geometry_ = {vertices, indices};
+        pending_ = std::make_shared<char>();
+        d->add([this, alive = std::weak_ptr<char>(pending_), v = std::move(vertices), i = std::move(indices),
+                t = model.textures] {
+            if (alive.expired()) return; // (the model is gone)
+            pending_.reset();
+            upload(v, i, t);
+        });
+        return;
+    }
+    upload(vertices, indices, model.textures);
+    if (keep_) geometry_ = {std::move(vertices), std::move(indices)};
+}
+
+void GpuModel::upload(const std::vector<scene::Vertex>& vertices, const std::vector<u32>& indices,
+                      const std::vector<scene::Texture>& textures) {
+    Uploader up(device_, ctx_->compressed_format());
+    if (!vertices.empty() && !indices.empty()) {
+        vertices_ = up.buffer(SDL_GPU_BUFFERUSAGE_VERTEX, vertices.data(), u32(vertices.size() * sizeof(scene::Vertex)));
+        if (index16_) {
+            std::vector<u16> idx16(indices.size());
+            for (size_t i = 0; i < indices.size(); ++i) idx16[i] = u16(indices[i]);
+            indices_ = up.buffer(SDL_GPU_BUFFERUSAGE_INDEX, idx16.data(), u32(idx16.size() * sizeof(u16)));
+        } else {
+            indices_ = up.buffer(SDL_GPU_BUFFERUSAGE_INDEX, indices.data(), u32(indices.size() * sizeof(u32)));
+        }
+    }
+    for (size_t k = 0; k < textures.size(); ++k) {
+        const scene::Texture& t = textures[k];
+        if (t.width && t.height && t.rgba.size() >= size_t(t.width) * t.height) {
+            // (texels that are exactly the picture: their hash, made once for every model sharing them)
+            const std::array<u64, 2> hash = t.rgba.size() == size_t(t.width) * t.height ? t.rgba.hash()
+                                                                                       : texel_hash(t.rgba.data(), size_t(t.width) * t.height);
+            const bool want_compress = !t.no_mips && !t.nearest;
+            textures_[k].texture = ctx_->acquire_texture(up, t.width, t.height, t.rgba.data(), &hash, want_compress,
+                                                         &textures_[k].compressed);
+            textures_[k].width = t.width, textures_[k].height = t.height;
+        }
+        if (!textures_[k].texture) LOG_WARN("Texture '%s' (%ux%u) not uploaded", t.name.c_str(), t.width, t.height);
     }
     if (!up.submit()) LOG_WARN("Model upload failed: %s", SDL_GetError());
 }
@@ -198,11 +248,12 @@ bool GpuModel::update_textures(const std::vector<TextureUpdate>& updates) {
             ok = false;
             continue;
         }
-        if (ctx_->take_texture(t->texture)) {
+        if (!t->compressed && ctx_->take_texture(t->texture)) {
             up.update_rgba(t->texture, t->width, t->height, u.rgba->data(), true, true);
         } else if (SDL_GPUTexture* own = up.texture_rgba(t->width, t->height, u.rgba->data(), true)) {
             ctx_->release_texture(t->texture); // other models keep drawing the shared texels
             t->texture = own;
+            t->compressed = false;
         } else {
             ok = false;
         }

@@ -82,6 +82,7 @@ ForceFeedbackConfig ForceFeedbackConfig::load(const IniDocument& ini) {
     c.strength = parse_float(get("strength"), c.strength, 0.0f, 2.0f);
     c.spring = parse_float(get("spring"), c.spring, 0.0f, 1.0f);
     c.trigger_force = parse_float(get("trigger_force"), c.trigger_force, 0.0f, 1.0f);
+    c.throttle_buzz = parse_float(get("throttle_buzz"), c.throttle_buzz, 0.0f, 1.0f);
     c.steering = parse_float(get("steering"), c.steering, 0.0f, 1.0f);
     c.understeer = parse_float(get("understeer"), c.understeer, 0.0f, 1.0f);
     const std::string mode = to_lower(get("wheel_mode").value_or(c.wheel_mode));
@@ -99,6 +100,7 @@ void ForceFeedbackConfig::save(IniDocument& ini) const {
     ini.set("ffb", "spring", fmt(spring));
     ini.set("ffb", "understeer", fmt(understeer));
     ini.set("ffb", "trigger_force", fmt(trigger_force));
+    ini.set("ffb", "throttle_buzz", fmt(throttle_buzz));
     ini.set("ffb", "invert", invert ? "on" : "off");
 }
 
@@ -134,8 +136,19 @@ TriggerEffect brake_trigger_effect(const ForceFeedbackState& s, const ForceFeedb
 }
 
 TriggerEffect throttle_trigger_effect(const ForceFeedbackState& s, const ForceFeedbackConfig& c) {
-    if (!c.enabled || !c.triggers || !s.triggers_on || s.traction <= 0.0f) return trigger_off();
-    return trigger_vibration(0.1f, 35, std::min(s.traction, 1.0f)); // the edge of grip under the finger, by its level
+    if (!c.enabled || !c.triggers || !s.triggers_on) return trigger_off();
+    const float level = std::round(std::clamp(s.traction, 0.0f, 1.0f) / kThrottleStep) * kThrottleStep;
+    return trigger_vibration(0.1f, kThrottleHz, level * c.throttle_buzz); // the edge of grip under the finger, by its level
+}
+
+ThrottleFeel felt_traction(ThrottleFeel f, float traction, float dt) {
+    traction = std::clamp(traction, 0.0f, 1.0f);
+    const float seconds = traction > f.level ? kThrottleRiseSeconds : kThrottleFallSeconds;
+    f.level += (traction - f.level) * std::clamp(dt / seconds, 0.0f, 1.0f);
+    f.hold = traction > 0 ? kThrottleHoldSeconds : std::max(f.hold - dt, 0.0f);
+    if (f.hold > 0) f.level = std::max(f.level, kThrottleStep);
+    else if (f.level < kThrottleStep) f.level = 0;
+    return f;
 }
 
 namespace {
@@ -248,10 +261,14 @@ void ForceFeedback::apply(SDL_JoystickID id, SDL_Gamepad* gamepad, SDL_Joystick*
     if (gamepad) {
         SDL_GamepadType type = SDL_GetGamepadType(gamepad);
         if (type == SDL_GAMEPAD_TYPE_PS5 && (brake_trigger >= 0 || throttle_trigger >= 0)) {
+            if (resumed) d.throttle = {}, d.throttle_at = time;
+            ForceFeedbackState felt = s;
+            felt.traction = (d.throttle = ffb::felt_traction(d.throttle, s.traction, float(time - d.throttle_at))).level;
+            d.throttle_at = time;
             // Both triggers in one packet: the brake's, the throttle's, else off.
             auto effect = [&](int axis) {
                 if (axis == brake_trigger) return ffb::brake_trigger_effect(s, cfg_);
-                if (axis == throttle_trigger) return ffb::throttle_trigger_effect(s, cfg_);
+                if (axis == throttle_trigger) return ffb::throttle_trigger_effect(felt, cfg_);
                 return ffb::trigger_off();
             };
             ffb::TriggerEffect l = effect(SDL_GAMEPAD_AXIS_LEFT_TRIGGER), r = effect(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
@@ -292,7 +309,7 @@ namespace {
 // Both wheel effects act on the steering axis alone (DirectInput's single-axis form: one axis,
 // Cartesian, direction 0) and play once for an infinite length. (Not SDL_HAPTIC_INFINITY plays:
 // SDL's Logitech HIDAPI driver takes that count as -1 and stops the effect.) On Windows and macOS
-// that length isn't infinite on the wheel: ffb::wheel_rerun_due.
+// that length is only infinite with our SDL patch (sdl-haptic-infinite.patch): ffb::wheel_rerun_due.
 SDL_HapticEffect wheel_spring(int coef) {
     SDL_HapticEffect e{};
     e.type = SDL_HAPTIC_SPRING;
@@ -341,6 +358,13 @@ bool ForceFeedback::has_wheel_forces(SDL_Joystick* joystick) {
     return forces;
 }
 
+// Logs the first failure each time feedback resumes: the steering force goes out many times a second.
+void ForceFeedback::check_effect(Dev& d, bool ok, const char* what) {
+    if (ok || d.effects_failed) return;
+    d.effects_failed = true;
+    LOG_WARN("Force feedback: could not %s an effect: %s", what, SDL_GetError());
+}
+
 void ForceFeedback::apply_wheel(Dev& d, SDL_Joystick* joystick, const ForceFeedbackState& s, double time, bool restart) {
     if (!d.haptic && !d.haptic_tried) {
         d.haptic_tried = true;
@@ -360,12 +384,13 @@ void ForceFeedback::apply_wheel(Dev& d, SDL_Joystick* joystick, const ForceFeedb
         if (features & SDL_HAPTIC_CONSTANT) d.constant_id = start_effect(d.haptic, wheel_constant(0), "constant force");
         d.effects_at = time;
     } else if (d.haptic && (restart || ffb::wheel_rerun_due(d.effects_at, time))) {
+        if (restart) d.effects_failed = false;
         // Each time feedback resumes (a race, after a pause): anything that reset the device's
         // force feedback meanwhile (its driver, another program) stopped the effects. And every few
         // seconds where the wheel's driver ends an "infinite" effect: playing it again starts it
         // over with the same force (no envelope), before it runs out.
         for (int id : {d.spring_id, d.constant_id})
-            if (id >= 0) SDL_RunHapticEffect(d.haptic, id, 1);
+            if (id >= 0) check_effect(d, SDL_RunHapticEffect(d.haptic, id, 1), "play");
         d.effects_at = time;
     }
     if (!d.haptic) return;
@@ -375,13 +400,13 @@ void ForceFeedback::apply_wheel(Dev& d, SDL_Joystick* joystick, const ForceFeedb
     int coef = ffb::wheel_spring_coefficient(s, cfg_);
     if (d.spring_id >= 0 && std::abs(coef - d.spring_coef) > 300) {
         SDL_HapticEffect e = wheel_spring(coef);
-        SDL_UpdateHapticEffect(d.haptic, d.spring_id, &e);
+        check_effect(d, SDL_UpdateHapticEffect(d.haptic, d.spring_id, &e), "change");
         d.spring_coef = coef;
     }
     int level = ffb::wheel_constant_level(s, cfg_);
     if (d.constant_id >= 0 && level != d.constant_level) {
         SDL_HapticEffect e = wheel_constant(level);
-        SDL_UpdateHapticEffect(d.haptic, d.constant_id, &e);
+        check_effect(d, SDL_UpdateHapticEffect(d.haptic, d.constant_id, &e), "change");
         d.constant_level = level;
     }
 }

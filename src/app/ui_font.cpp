@@ -4,9 +4,11 @@
 #include "render/gamma_pass.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -26,6 +28,8 @@ extern const unsigned char kBody[];
 extern const std::size_t kBody_size;
 extern const unsigned char kTitle[];
 extern const std::size_t kTitle_size;
+extern const unsigned char kPrompt[];
+extern const std::size_t kPrompt_size;
 } // namespace font_data
 
 namespace {
@@ -73,8 +77,51 @@ Face load_face(const unsigned char* data, std::size_t size, const char* name) {
 const Face& face(FontFace which) {
     static const Face body = load_face(font_data::kBody, font_data::kBody_size, "body");
     static const Face title = load_face(font_data::kTitle, font_data::kTitle_size, "title");
-    return which == FontFace::Title ? title : body;
+    static const Face prompt = load_face(font_data::kPrompt, font_data::kPrompt_size, "prompt");
+    return which == FontFace::Title ? title : which == FontFace::Prompt ? prompt : body;
 }
+
+// Button glyphs are drawn kPromptScale times the text's em (PromptFont's face buttons are then a
+// little taller than the capitals), flat ones (shoulder buttons, wide keys) larger until they are
+// kPromptMinHeight em tall (at most kPromptMaxScale), each centred on the capitals.
+constexpr float kPromptScale = 1.1f, kPromptMinHeight = 0.62f, kPromptMaxScale = 1.7f;
+
+bool is_prompt(u32 cp) { return cp >= ui_font::kPromptBase && cp < ui_font::kPromptBase + 0x10000; }
+
+// The app's letters (set_borrowed_font), each kept once asked for.
+struct Borrowed {
+    ui_font::BorrowedFont font;
+    std::unordered_map<u32, std::optional<ui_font::BorrowedGlyph>> glyphs;
+    u32 generation = 0; // a font set since: the atlases' letters are another's
+
+    const ui_font::BorrowedGlyph* find(u32 cp) {
+        if (!font) return nullptr;
+        auto it = glyphs.find(cp);
+        if (it == glyphs.end()) {
+            std::optional<ui_font::BorrowedGlyph> g = font(cp);
+            if (g && (g->width <= 0 || g->height <= 0 || (!g->alpha.empty() && g->alpha.size() != size_t(g->width) * size_t(g->height))))
+                g.reset();
+            it = glyphs.emplace(cp, std::move(g)).first;
+        }
+        return it->second ? &*it->second : nullptr;
+    }
+};
+
+Borrowed& borrowed() {
+    static Borrowed b;
+    return b;
+}
+
+// Where `cp` comes from in text set in `f`: PromptFont for prompt_glyph()s (when it loaded), the app's font for letters the
+// embedded one lacks.
+struct Source {
+    const Face* face; // null: borrowed
+    FontFace which;
+    int glyph; // its index; borrowed: the code point
+    float scale = 1; // of the em (button glyphs)
+    float mid = 0;   // button glyphs: the middle of the glyph's box above the baseline, in its em
+};
+Source source(FontFace f, u32 cp);
 
 // Next code point of UTF-8 `s` at `i` (advances `i`); malformed -> '?'.
 u32 next_cp(std::string_view s, size_t& i) {
@@ -91,10 +138,78 @@ u32 next_cp(std::string_view s, size_t& i) {
     return c;
 }
 
+// The Latin form of a character of the Japanese and Chinese sets: full-width letters and signs, the middle dots.
+u32 plain_form(u32 cp) {
+    if (cp >= 0xFF01 && cp <= 0xFF5E) return cp - 0xFEE0;
+    return cp == 0x30FB || cp == 0xFF65 ? 0xB7 : cp;
+}
+
 // Glyph index for `cp`, falling back to '?' for characters Barlow lacks.
 int glyph_index(const Face& f, u32 cp) {
     int g = stbtt_FindGlyphIndex(&f.info, int(cp));
     return g ? g : stbtt_FindGlyphIndex(&f.info, int(kReplacement));
+}
+
+Source source(FontFace f, u32 cp) {
+    if (is_prompt(cp)) {
+        const Face& p = face(FontFace::Prompt);
+        if (p.ok)
+            if (int g = stbtt_FindGlyphIndex(&p.info, int(cp - ui_font::kPromptBase))) {
+                int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+                stbtt_GetGlyphBox(&p.info, g, &x0, &y0, &x1, &y1);
+                const float per_em = stbtt_ScaleForMappingEmToPixels(&p.info, 1.0f);
+                const float h = float(y1 - y0) * per_em;
+                const float scale = h > 0 ? std::clamp(kPromptMinHeight / h, kPromptScale, kPromptMaxScale) : kPromptScale;
+                return {&p, FontFace::Prompt, g, scale, float(y0 + y1) / 2 * per_em};
+            }
+        cp = kReplacement;
+    }
+    const Face& t = face(f);
+    if (cp >= 0x80 && !stbtt_FindGlyphIndex(&t.info, int(cp))) {
+        if (borrowed().find(cp)) return {nullptr, FontFace::Borrowed, int(cp)};
+        cp = plain_form(cp);
+    }
+    return {&t, f, glyph_index(t, cp)};
+}
+
+// The advance of a glyph that is not the text's own font's, in units at `em`.
+float other_advance(const Source& src, float em) {
+    if (!src.face) {
+        const ui_font::BorrowedGlyph* g = borrowed().find(u32(src.glyph));
+        return g ? em * float(g->width) / float(g->height) : 0.0f;
+    }
+    int adv = 0;
+    stbtt_GetGlyphHMetrics(&src.face->info, src.glyph, &adv, nullptr);
+    return float(adv) * stbtt_ScaleForMappingEmToPixels(&src.face->info, em * src.scale);
+}
+
+// Lift of button glyph `src`'s baseline above the text's, in units at `em`; a borrowed one's: its cell's middle.
+float prompt_lift(FontFace f, float em, const Source& src) { return face(f).cap * em / 2 - src.mid * src.scale * em; }
+
+// Catmull-Rom's weights for the four samples round a place `t` (0 .. 1) between the middle two.
+std::array<float, 4> cubic(float t) {
+    const float t2 = t * t, t3 = t2 * t;
+    return {(-t3 + 2 * t2 - t) / 2, (3 * t3 - 5 * t2 + 2) / 2, (-3 * t3 + 4 * t2 + t) / 2, (t3 - t2) / 2};
+}
+
+// `n` samples `stride` apart as `m`: the mean under each when there are fewer, else the curve through them.
+void resize_line(const float* in, int n, size_t stride, float* out, int m, size_t out_stride) {
+    const float step = float(n) / float(m);
+    for (int i = 0; i < m; ++i) {
+        float v = 0;
+        if (m < n) {
+            const float a = float(i) * step, b = std::min(a + step, float(n));
+            for (int k = int(a); k < n && float(k) < b; ++k)
+                v += in[size_t(k) * stride] * (std::min(b, float(k + 1)) - std::max(a, float(k)));
+            v /= step;
+        } else {
+            const float at = (float(i) + 0.5f) * step - 0.5f, f = std::floor(at);
+            const std::array<float, 4> w = cubic(at - f);
+            for (int k = 0; k < 4; ++k)
+                if (const int j = int(f) + k - 1; j >= 0 && j < n) v += in[size_t(j) * stride] * w[size_t(k)]; // (nothing past the edge)
+        }
+        out[size_t(i) * out_stride] = v;
+    }
 }
 
 } // namespace
@@ -103,6 +218,44 @@ namespace ui_font {
 
 bool available() { return face(FontFace::Body).ok && face(FontFace::Title).ok; }
 
+bool prompts_available() { return face(FontFace::Prompt).ok; }
+
+std::string prompt_glyph(u32 cp) {
+    const u32 c = kPromptBase + (cp & 0xFFFF); // 4 UTF-8 bytes
+    return {char(0xF0 | (c >> 18)), char(0x80 | ((c >> 12) & 0x3F)), char(0x80 | ((c >> 6) & 0x3F)), char(0x80 | (c & 0x3F))};
+}
+
+void set_borrowed_font(BorrowedFont font) {
+    Borrowed& b = borrowed();
+    b.font = std::move(font);
+    b.glyphs.clear();
+    ++b.generation;
+}
+
+bool can_draw(std::string_view s) {
+    const Face& f = face(FontFace::Body);
+    if (!f.ok) return false;
+    for (size_t i = 0; i < s.size();) {
+        const u32 cp = next_cp(s, i);
+        if (cp < 0x20 || is_prompt(cp) || stbtt_FindGlyphIndex(&f.info, int(cp))) continue;
+        if (!borrowed().find(cp) && !stbtt_FindGlyphIndex(&f.info, int(plain_form(cp)))) return false;
+    }
+    return true;
+}
+
+std::vector<u8> resize_glyph(const BorrowedGlyph& g, int w, int h) {
+    std::vector<u8> out(size_t(std::max(w, 0)) * size_t(std::max(h, 0)), 0);
+    if (out.empty() || g.alpha.empty()) return out;
+    const size_t gw = size_t(g.width), gh = size_t(g.height), ow = size_t(w), oh = size_t(h);
+    std::vector<float> in(g.alpha.begin(), g.alpha.end()), rows(ow * gh), all(ow * oh);
+    for (size_t y = 0; y < gh; ++y) resize_line(&in[y * gw], g.width, 1, &rows[y * ow], w, 1);
+    for (size_t x = 0; x < ow; ++x) resize_line(&rows[x], g.height, ow, &all[x], h, ow);
+    // Enlarged, an edge one pixel wide spreads over as many as the scale: steeper by it, it is one wide again.
+    const float steep = std::max(1.0f, float(h) / float(g.height));
+    for (size_t i = 0; i < out.size(); ++i) out[i] = u8(std::lround(std::clamp((all[i] - 127.5f) * steep + 127.5f, 0.0f, 255.0f)));
+    return out;
+}
+
 float cap_height(FontFace which, float em) { return face(which).cap * em; }
 
 float width(FontFace which, float em, std::string_view s) {
@@ -110,16 +263,29 @@ float width(FontFace which, float em, std::string_view s) {
     if (!f.ok) return 0;
     const float k = stbtt_ScaleForMappingEmToPixels(&f.info, em);
     int units = 0, prev = 0;
+    float prompts = 0; // button and borrowed glyphs' advances, in units
     for (size_t i = 0; i < s.size();) {
         u32 cp = next_cp(s, i);
-        int g = glyph_index(f, cp), adv = 0;
-        if (cp >= 32 && cp < 127) adv = f.ascii_adv[cp - 32];
-        else stbtt_GetGlyphHMetrics(&f.info, g, &adv, nullptr);
-        if (prev) units += stbtt_GetGlyphKernAdvance(&f.info, prev, g);
+        if (cp >= 32 && cp < 127) {
+            const int g = glyph_index(f, cp);
+            if (prev) units += stbtt_GetGlyphKernAdvance(&f.info, prev, g);
+            units += f.ascii_adv[cp - 32];
+            prev = g;
+            continue;
+        }
+        const Source src = source(which, cp);
+        if (src.face != &f) { // never kerned against text
+            prompts += other_advance(src, em);
+            prev = 0;
+            continue;
+        }
+        int adv = 0;
+        stbtt_GetGlyphHMetrics(&f.info, src.glyph, &adv, nullptr);
+        if (prev) units += stbtt_GetGlyphKernAdvance(&f.info, prev, src.glyph);
         units += adv;
-        prev = g;
+        prev = src.glyph;
     }
-    return float(units) * k;
+    return float(units) * k + prompts;
 }
 
 } // namespace ui_font
@@ -135,6 +301,7 @@ struct UiFontRenderer::Impl {
         FontFace face{};
         int px = 0;
         float scale = 0; // font units -> px
+        u32 generation = 0; // the borrowed font's
         SDL_Texture* tex = nullptr;
         int w = 0, h = 0;
         std::vector<u8> alpha;
@@ -158,10 +325,15 @@ struct UiFontRenderer::Impl {
     }
 
     static constexpr int kMaxSide = 2048;
-    static constexpr size_t kMaxAtlases = 8;
+    static constexpr size_t kMaxAtlases = 12; // the faces' sizes, the button glyphs' and the borrowed letters'
 
     Atlas& atlas(FontFace f, int px) {
         ++tick;
+        std::erase_if(atlases, [](const std::unique_ptr<Atlas>& a) { // another borrowed font since
+            if (a->face != FontFace::Borrowed || a->generation == borrowed().generation) return false;
+            if (a->tex) SDL_DestroyTexture(a->tex);
+            return true;
+        });
         for (auto& a : atlases)
             if (a->face == f && a->px == px) return a->last_used = tick, *a;
         if (atlases.size() >= kMaxAtlases) { // window resized many times: drop the least recently used
@@ -171,8 +343,8 @@ struct UiFontRenderer::Impl {
             atlases.erase(lru);
         }
         auto a = std::make_unique<Atlas>();
-        a->face = f, a->px = px, a->last_used = tick;
-        a->scale = stbtt_ScaleForMappingEmToPixels(&face(f).info, float(px));
+        a->face = f, a->px = px, a->last_used = tick, a->generation = borrowed().generation;
+        if (f != FontFace::Borrowed) a->scale = stbtt_ScaleForMappingEmToPixels(&face(f).info, float(px));
         int w = 256;
         while (w < px * 12 && w < kMaxSide) w *= 2;
         int h = 64;
@@ -186,9 +358,13 @@ struct UiFontRenderer::Impl {
     // Packs glyph `g` into `a`; grows the atlas (or starts it over) when full.
     const Glyph& glyph(Atlas& a, int g) {
         if (auto it = a.glyphs.find(g); it != a.glyphs.end()) return it->second;
-        const stbtt_fontinfo& info = face(a.face).info;
-        int x0, y0, x1, y1;
-        stbtt_GetGlyphBitmapBox(&info, g, a.scale, a.scale, &x0, &y0, &x1, &y1);
+        const ui_font::BorrowedGlyph* letter = a.face == FontFace::Borrowed ? borrowed().find(u32(g)) : nullptr;
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        if (letter) { // the cell `px` tall, its middle on the baseline (prompt_lift)
+            if (!letter->alpha.empty()) x1 = std::max(1, int(std::lround(float(a.px * letter->width) / float(letter->height)))), y0 = -a.px / 2, y1 = y0 + a.px;
+        } else if (a.face != FontFace::Borrowed) {
+            stbtt_GetGlyphBitmapBox(&face(a.face).info, g, a.scale, a.scale, &x0, &y0, &x1, &y1);
+        }
         Glyph gl;
         gl.w = std::min(x1 - x0, a.w - 2), gl.h = std::min(y1 - y0, kMaxSide - 2);
         gl.xoff = x0, gl.yoff = y0;
@@ -207,8 +383,13 @@ struct UiFontRenderer::Impl {
                 a.recreate = true;
             }
             gl.x = a.shelf_x, gl.y = a.shelf_y;
-            stbtt_MakeGlyphBitmap(&info, &a.alpha[size_t(gl.y) * size_t(a.w) + size_t(gl.x)], gl.w, gl.h, a.w, a.scale,
-                                  a.scale, g);
+            u8* at = &a.alpha[size_t(gl.y) * size_t(a.w) + size_t(gl.x)];
+            if (letter) {
+                const std::vector<u8> px = ui_font::resize_glyph(*letter, gl.w, gl.h);
+                for (int y = 0; y < gl.h; ++y) std::copy_n(&px[size_t(y) * size_t(gl.w)], gl.w, at + size_t(y) * size_t(a.w));
+            } else {
+                stbtt_MakeGlyphBitmap(&face(a.face).info, at, gl.w, gl.h, a.w, a.scale, a.scale, g);
+            }
             a.shelf_x += gl.w + 1;
             a.shelf_h = std::max(a.shelf_h, gl.h);
             if (a.dirty_y1 <= a.dirty_y0) a.dirty_y0 = gl.y, a.dirty_y1 = gl.y + gl.h;
@@ -274,49 +455,77 @@ bool UiFontRenderer::draw(FontFace which, float em, float x, float baseline, std
     const float ox = wx0 * density, oy = wy0 * density;
 
     const int px = std::clamp(int(std::lround(em * ppu)), 4, 512);
-    Impl::Atlas& a = impl_->atlas(which, px);
     const float k = stbtt_ScaleForMappingEmToPixels(&f.info, em); // font units -> render units
 
     auto& verts = impl_->verts;
     auto& idx = impl_->idx;
-    verts.clear(), idx.clear();
     const float by = std::round(oy + baseline * ppu);
     const SDL_FColor col = c;
-    int units = 0, prev = 0;
-    std::vector<std::pair<int, float>> placed; // glyph, pen x in output pixels
+    // Each glyph's face and pixel size, index, pen x in output pixels and baseline lift. Button
+    // glyphs (prompt_glyph) come from PromptFont's atlases at their own sizes, borrowed letters from
+    // theirs at the text's, and neither is kerned against the text.
+    struct Placed {
+        FontFace face;
+        int px;
+        int g;
+        float pen, lift;
+    };
+    std::vector<Placed> placed;
     placed.reserve(s.size());
+    int units = 0, prev = 0;
+    float prompts = 0; // button and borrowed glyphs' advances, render units
     for (size_t i = 0; i < s.size();) {
-        u32 cp = next_cp(s, i);
-        int g = glyph_index(f, cp), adv = 0;
-        stbtt_GetGlyphHMetrics(&f.info, g, &adv, nullptr);
-        if (prev) units += stbtt_GetGlyphKernAdvance(&f.info, prev, g);
-        placed.emplace_back(g, std::round(ox + (x + float(units) * k) * ppu));
+        const Source src = source(which, next_cp(s, i));
+        const float pen = std::round(ox + (x + float(units) * k + prompts) * ppu);
+        if (src.face != &f) {
+            const int gpx = std::clamp(int(std::lround(em * src.scale * ppu)), 4, 512);
+            placed.push_back({src.which, gpx, src.glyph, pen, std::round(prompt_lift(which, em, src) * ppu)});
+            prompts += other_advance(src, em);
+            prev = 0;
+            continue;
+        }
+        int adv = 0;
+        stbtt_GetGlyphHMetrics(&f.info, src.glyph, &adv, nullptr);
+        if (prev) units += stbtt_GetGlyphKernAdvance(&f.info, prev, src.glyph);
+        placed.push_back({which, px, src.glyph, std::round(ox + (x + float(units) * k + prompts) * ppu), 0});
         units += adv;
-        prev = g;
+        prev = src.glyph;
     }
-    // Pack first: growing the atlas recreates its texture. A full atlas starts
-    // over, which can drop glyphs of this string packed before it: pack again.
-    for (int pass = 0; pass < 2; ++pass) {
-        for (const auto& [g, pen] : placed) impl_->glyph(a, g);
-        if (std::all_of(placed.begin(), placed.end(), [&](const auto& p) { return a.glyphs.count(p.first) != 0; })) break;
+    // One batch per atlas: the text's, then the borrowed letters' and each button glyph size's.
+    std::vector<std::pair<FontFace, int>> parts{{which, px}};
+    for (const Placed& p : placed)
+        if (std::find(parts.begin(), parts.end(), std::pair{p.face, p.px}) == parts.end()) parts.emplace_back(p.face, p.px);
+    for (const auto& [part, part_px] : parts) {
+        Impl::Atlas& a = impl_->atlas(part, part_px);
+        const auto mine = [&](const Placed& p) { return p.face == part && p.px == part_px; };
+        // Pack first: growing the atlas recreates its texture. A full atlas starts over, which
+        // can drop glyphs of this string packed before it: pack again.
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const Placed& p : placed)
+                if (mine(p)) impl_->glyph(a, p.g);
+            if (std::all_of(placed.begin(), placed.end(), [&](const Placed& p) { return !mine(p) || a.glyphs.count(p.g); }))
+                break;
+        }
+        if (!impl_->upload(a)) return false;
+        const float iw = 1.0f / float(a.w), ih = 1.0f / float(a.h);
+        verts.clear(), idx.clear();
+        for (const Placed& p : placed) {
+            if (!mine(p)) continue;
+            const Impl::Glyph& gl = impl_->glyph(a, p.g);
+            if (gl.w <= 0 || gl.h <= 0) continue;
+            const float x0 = (p.pen + float(gl.xoff) - ox) / ppu, y0 = (by - p.lift + float(gl.yoff) - oy) / ppu;
+            const float x1 = x0 + float(gl.w) / ppu, y1 = y0 + float(gl.h) / ppu;
+            const float u0 = float(gl.x) * iw, v0 = float(gl.y) * ih;
+            const float u1 = float(gl.x + gl.w) * iw, v1 = float(gl.y + gl.h) * ih;
+            const int b = int(verts.size());
+            verts.push_back({{x0, y0}, col, {u0, v0}});
+            verts.push_back({{x1, y0}, col, {u1, v0}});
+            verts.push_back({{x1, y1}, col, {u1, v1}});
+            verts.push_back({{x0, y1}, col, {u0, v1}});
+            for (int q : {0, 1, 2, 0, 2, 3}) idx.push_back(b + q);
+        }
+        if (!verts.empty()) SDL_RenderGeometry(r, a.tex, verts.data(), int(verts.size()), idx.data(), int(idx.size()));
     }
-    if (!impl_->upload(a)) return false;
-    const float iw = 1.0f / float(a.w), ih = 1.0f / float(a.h);
-    for (const auto& [g, pen] : placed) {
-        const Impl::Glyph& gl = impl_->glyph(a, g);
-        if (gl.w <= 0 || gl.h <= 0) continue;
-        const float x0 = (pen + float(gl.xoff) - ox) / ppu, y0 = (by + float(gl.yoff) - oy) / ppu;
-        const float x1 = x0 + float(gl.w) / ppu, y1 = y0 + float(gl.h) / ppu;
-        const float u0 = float(gl.x) * iw, v0 = float(gl.y) * ih;
-        const float u1 = float(gl.x + gl.w) * iw, v1 = float(gl.y + gl.h) * ih;
-        const int b = int(verts.size());
-        verts.push_back({{x0, y0}, col, {u0, v0}});
-        verts.push_back({{x1, y0}, col, {u1, v0}});
-        verts.push_back({{x1, y1}, col, {u1, v1}});
-        verts.push_back({{x0, y1}, col, {u0, v1}});
-        for (int q : {0, 1, 2, 0, 2, 3}) idx.push_back(b + q);
-    }
-    if (!verts.empty()) SDL_RenderGeometry(r, a.tex, verts.data(), int(verts.size()), idx.data(), int(idx.size()));
     return true;
 }
 

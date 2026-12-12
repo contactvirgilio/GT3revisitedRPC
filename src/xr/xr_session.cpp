@@ -2,6 +2,7 @@
 
 #include "xr/xr_internal.h"
 
+#include "base/app_identity.h"
 #include "base/config.h"
 #include "base/log.h"
 #include "render/shaders/generated/present_frag.h"
@@ -79,7 +80,9 @@ Settings Settings::load(const IniDocument& cfg) {
     Settings s;
     s.stereo = flag(cfg, "stereo", s.stereo);
     s.level_horizon = flag(cfg, "level_horizon", s.level_horizon);
+    if (auto v = number(cfg, "body_roll"); v && std::isfinite(*v)) s.body_roll = clampf(*v, 0, 100) / 100.0f;
     s.show_car = flag(cfg, "car_body", s.show_car);
+    s.clear_windows = to_lower(cfg.get("vr", "car_windows").value_or("clear")) != "tinted";
     s.wheel = to_lower(cfg.get("vr", "steering").value_or("stick")) == "wheel";
     if (auto v = number(cfg, "wheel_degrees")) s.wheel_degrees = int(clampf(*v, 90, 900));
     if (auto v = number(cfg, "screen_distance")) s.screen_distance = clampf(*v, 1.0f, 10.0f);
@@ -100,7 +103,9 @@ Settings Settings::load(const IniDocument& cfg) {
 void Settings::save(IniDocument& cfg) const {
     cfg.set("vr", "stereo", stereo ? "on" : "off");
     cfg.set("vr", "level_horizon", level_horizon ? "on" : "off");
+    cfg.set("vr", "body_roll", std::to_string(int(std::lround(body_roll * 100))));
     cfg.set("vr", "car_body", show_car ? "on" : "off");
+    cfg.set("vr", "car_windows", clear_windows ? "clear" : "tinted");
     cfg.set("vr", "steering", wheel ? "wheel" : "stick");
     cfg.set("vr", "wheel_degrees", std::to_string(wheel_degrees));
     cfg.set("vr", "screen_distance", fmt(screen_distance));
@@ -135,7 +140,7 @@ public:
         gipa_ = reinterpret_cast<PFN_xrGetInstanceProcAddr>(SDL_OpenXR_GetXrGetInstanceProcAddr());
         PFN_xrCreateInstance create_instance = nullptr;
         auto ci = xr_init<XrInstanceCreateInfo>(XR_TYPE_INSTANCE_CREATE_INFO);
-        std::strcpy(ci.applicationInfo.applicationName, "GT3 Revisited");
+        std::snprintf(ci.applicationInfo.applicationName, sizeof(ci.applicationInfo.applicationName), "%s", app_identity().name.c_str());
         ci.applicationInfo.apiVersion = XR_API_VERSION_1_0;
         const XrResult r = fn(XR_NULL_HANDLE, "xrCreateInstance", create_instance) ? create_instance(&ci, &inst_)
                                                                                    : XR_ERROR_RUNTIME_UNAVAILABLE;
@@ -286,8 +291,8 @@ bool Session::prepare_device(SDL_PropertiesID props, DeviceRequest& req) {
     SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_ENABLE_BOOLEAN, true);
     SDL_SetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_INSTANCE_POINTER, &req.instance);
     SDL_SetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_SYSTEM_ID_POINTER, &req.system);
-    SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_APPLICATION_NAME_STRING, "GT3 Revisited");
-    SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_ENGINE_NAME_STRING, "GT3 Revisited");
+    SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_APPLICATION_NAME_STRING, app_identity().name.c_str());
+    SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_ENGINE_NAME_STRING, app_identity().name.c_str());
     if (!req.names.empty()) {
         SDL_SetNumberProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_EXTENSION_COUNT_NUMBER, Sint64(req.names.size()));
         SDL_SetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_XR_EXTENSION_NAMES_POINTER, req.names.data());

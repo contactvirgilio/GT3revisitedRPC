@@ -8,6 +8,7 @@
 #include "base/game_random.h"
 #include "disc/volume.h"
 #include "formats/menu/mbl.h"
+#include "formats/png_writer.h"
 #include "game/data/car_database.h"
 #include "game/data/mod_events.h"
 #include "game/gt_mode.h"
@@ -16,6 +17,7 @@
 #include "race/exact_setup.h"
 #include "sim/exact/params_build.h"
 #include "race/pool_draw.h"
+#include "race/results.h"
 #include "menu/flow/menu_set.h"
 #include "vfs/mod_archive.h"
 #include "vfs/vfs.h"
@@ -23,6 +25,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <set>
 
 using namespace gt3r;
 using namespace gt3r::test;
@@ -34,6 +37,7 @@ const char* kChampionship = R"(
 title = Hot Hatch Cup      ; a comment
 description = Three rounds for front-wheel-drive hatchbacks.
 picture = pictures/hatch.png
+icon = pictures/hatch_icon.png
 league = r/beginner/beginner
 championship = yes
 prizes = 5000, 3000, 2000, 1000, 500, 250
@@ -57,9 +61,13 @@ laps = 2
 course = midfield
 laps = 3
 skill = hard
+catch_up = off
 [race3]
 course = rome
 laps = 4
+catch_up = on
+grid = listed
+place = 2
 )";
 
 const char* kSingles = R"(
@@ -110,31 +118,39 @@ TEST(mod_event_parse) {
     auto d = data::parse_mod_event(champ, "hatch", &err, &warns);
     CHECK(d.has_value());
     if (!d) return;
-    CHECK(d->id == "hatch" && d->title == "Hot Hatch Cup" && d->picture == "pictures/hatch.png");
+    CHECK(d->id == "hatch" && d->title == "Hot Hatch Cup" && d->picture == "pictures/hatch.png" && d->icon == "pictures/hatch_icon.png");
     CHECK(d->league == "r/beginner/beginner" && d->championship);
-    CHECK(d->prizes[0] == 5000 && d->prizes[5] == 250 && d->bonus == 10000 && d->prize_car == "r34_gtr_v_99");
+    CHECK(d->prizes[0] == 5000 && d->prizes[5] == 250 && d->bonus == 10000 && d->prize_cars.size() == 1 &&
+          d->prize_cars[0].car == "r34_gtr_v_99" && d->prize_cars[0].paint == -1); // (a file before the roulette: prize_car)
     CHECK(d->license == 3 && d->drivetrain == 1 && d->aspiration == 1 && d->car_class == 3);
     CHECK(d->allowed.size() == 3 && d->allowed[1] == "demio_glx_00");
     CHECK(d->field.size() == 3 && d->field[0].color == 1234 && d->field[1].label == "mira_tr_xx_avar_97");
     CHECK(d->field[1].color == 0xFFFFFFFFu && d->field[2].color == 0);
     CHECK(d->races.size() == 3 && d->races[2].course == "rome" && d->races[2].laps == 4);
     CHECK(d->races[0].skill == -1 && d->races[1].skill == 2);
+    CHECK(d->races[0].catch_up == -1 && d->races[1].catch_up == 0 && d->races[2].catch_up == 1);
+    CHECK(d->races[0].grid == 0 && d->races[0].place == 0 && d->races[2].grid == 1 && d->races[2].place == 2);
     CHECK(warns.empty());
     // What the creator writes reads back the same.
     auto again = data::parse_mod_event(data::format_mod_event(*d), "hatch", &err);
     CHECK(again.has_value());
     if (again) {
         CHECK(again->title == d->title && again->description == d->description && again->league == d->league);
-        CHECK(again->prizes == d->prizes && again->bonus == d->bonus && again->prize_car == d->prize_car);
+        CHECK(again->picture == d->picture && again->icon == d->icon);
+        CHECK(again->prizes == d->prizes && again->bonus == d->bonus && again->prize_cars.size() == 1 &&
+              again->prize_cars[0].car == "r34_gtr_v_99");
         CHECK(again->license == d->license && again->drivetrain == d->drivetrain && again->car_class == d->car_class);
         CHECK(again->allowed == d->allowed);
         CHECK(again->field.size() == 3 && again->field[2].label == "demio_glx_00" && again->field[0].color == 1234 &&
               again->field[1].color == 0xFFFFFFFFu);
         CHECK(again->races.size() == 3 && again->races[1].laps == 3 && again->races[1].skill == 2 && again->races[0].skill == -1);
+        CHECK(again->races[0].catch_up == -1 && again->races[1].catch_up == 0 && again->races[2].catch_up == 1);
+        CHECK(again->races[0].grid == 0 && again->races[0].place == 0 && again->races[2].grid == 1 && again->races[2].place == 2);
     }
     // A race of its own lineup, its place "last" by default.
     auto s = data::parse_mod_event(singles, "sprint", &err);
     CHECK(s && !s->championship && s->races[1].opponents.size() == 2 && s->races[1].opponents[0].color == 77);
+    CHECK(s && s->picture.empty() && s->icon.empty() && data::format_mod_event(*s).find("icon") == std::string::npos);
     // Unknown words are warnings; no race is an error.
     warns.clear();
     CHECK(data::parse_mod_event("[event]\ntitle = x\n[entry]\nlicense = q\n[race1]\ncourse = rome\n", "x", &err, &warns));
@@ -190,35 +206,38 @@ namespace {
 struct EventWorld {
     std::shared_ptr<game::GtData> data;
     menu::MblFile flow;
+    menu::flow::FileReader read;
     std::string error;
 };
 
 u32 g_vitz2 = 0, g_r34_1 = 0; // the colour ids the files name (the Vitz's third paint, the R34's second)
 
-EventWorld event_world(Disc& disc) {
+// `extra`: more event files of the mod (name, text), after the championship and the sprint.
+EventWorld event_world(Disc& disc, const std::vector<std::pair<std::string, std::string>>& extra = {}) {
     EventWorld w;
-    const Volume& vol = disc.volume();
+    // The game's own file names for the disc's region (paramdb_jp.db ...): a Vfs over it.
+    auto vfs = std::make_shared<Vfs>(&disc.volume());
     {
         game::GtData plain;
-        plain.load([&vol](const std::string& p) -> std::optional<Bytes> {
-            if (p == Vfs::kProgramFile) return vol.read_program();
-            const Volume::Entry* e = vol.find(p);
-            if (!e) return std::nullopt;
-            return vol.read(*e);
-        });
+        plain.load([vfs](const std::string& p) { return vfs->read(p); });
         g_vitz2 = plain.color_id("vitz_euro_00", 2), g_r34_1 = plain.color_id("r34_gtr_v_99", 1);
     }
     const std::filesystem::path mod = temp_dir("mod_events_disc") / "my_events";
     write_text(mod / "events" / "hatch.ini", with_colors(kChampionship, g_vitz2, g_r34_1));
     write_text(mod / "events" / "sprint.ini", with_colors(kSingles, g_vitz2, g_r34_1));
-    const std::string list = "my_events\t" + (mod / "events" / "hatch.ini").generic_string() + "\nmy_events\t" +
-                             (mod / "events" / "sprint.ini").generic_string() + "\n";
-    menu::flow::FileReader read = [&vol, list](const std::string& p) -> std::optional<Bytes> {
+    // The championship's pictures (the sprint has none): a full-screen picture and a strip icon.
+    std::filesystem::create_directories(mod / "pictures");
+    write_host_file((mod / "pictures" / "hatch.png").generic_string(), encode_png(640, 448, std::vector<u32>(640 * 448, 0xFF0000FFu)));
+    write_host_file((mod / "pictures" / "hatch_icon.png").generic_string(), encode_png(204, 108, std::vector<u32>(204 * 108, 0xFF00FF00u)));
+    std::string list = "my_events\t" + (mod / "events" / "hatch.ini").generic_string() + "\nmy_events\t" +
+                       (mod / "events" / "sprint.ini").generic_string() + "\n";
+    for (const auto& [name, text] : extra) {
+        write_text(mod / "events" / (name + ".ini"), text);
+        list += "my_events\t" + (mod / "events" / (name + ".ini")).generic_string() + "\n";
+    }
+    menu::flow::FileReader read = [vfs, list](const std::string& p) -> std::optional<Bytes> {
         if (p == Vfs::kModCarsList) return Bytes(list.begin(), list.end());
-        if (p == Vfs::kProgramFile) return vol.read_program();
-        const Volume::Entry* e = vol.find(p);
-        if (!e) return std::nullopt;
-        return vol.read(*e);
+        return vfs->read(p);
     };
     game::install_mod_menu_patches();
     game::forget_mod_menu_plan();
@@ -228,6 +247,7 @@ EventWorld event_world(Disc& disc) {
         w.flow = menu::MblFile::parse(*mb);
         menu::flow::menu_patches().flow("gt_mode", read, w.flow);
     }
+    w.read = read;
     return w;
 }
 
@@ -283,6 +303,22 @@ TEST(mod_event_disc_records) {
             CHECK(from_base);
         }
     }
+    // A race's catch-up (the rubber band, event +0x1B7 .. +0x1BC): none, the arcade Normal race's, else the base race's.
+    const data::Event* normal = db.event("ANST0001");
+    const data::Event* r3 = db.event("Xmy_events_hatch_0503");
+    CHECK(normal && r3);
+    if (normal && r1 && r2 && r3) {
+        CHECK(std::all_of(r2->bytes.begin() + 0x1B7, r2->bytes.begin() + 0x1BD, [](u8 v) { return v == 0; }));
+        CHECK(std::equal(r3->bytes.begin() + 0x1B7, r3->bytes.begin() + 0x1BD, normal->bytes.begin() + 0x1B7));
+        bool from_base = false; // (race 1: the base race's driving and rubber band, both)
+        for (const data::Event& e : db.events())
+            if (!e.label.empty() && e.label[0] == 'G' && e.bytes.size() >= 0x1BD &&
+                std::equal(e.bytes.begin() + 0x19C, e.bytes.begin() + 0x1B4, r1->bytes.begin() + 0x19C) &&
+                std::equal(e.bytes.begin() + 0x1B7, e.bytes.begin() + 0x1BD, r1->bytes.begin() + 0x1B7))
+                from_base = true;
+        CHECK(from_base);
+        CHECK(std::any_of(r3->bytes.begin() + 0x1B7, r3->bytes.begin() + 0x1BD, [](u8 v) { return v != 0; }));
+    }
     // Its own lineup: race 2 of the sprint has two cars racing (the player and the R34).
     CHECK(gt.rules("Xmy_events_sprint_0002")->cars == 2);
     CHECK(w.data->result_code("Xmy_events_hatch_0500") && w.data->result_code("Xmy_events_sprint_0002"));
@@ -315,6 +351,44 @@ TEST(mod_event_disc_menus) {
     CHECK(rs && rs->championship() && rs->races.size() == 3);
 }
 
+// The league page's strip shows an event's icon and its flyer the picture; an event without
+// either shows neither.
+TEST(mod_event_disc_icon) {
+    Disc* disc = test_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    EventWorld w = event_world(*disc);
+    menu::flow::MenuSet set(w.read, "gt_mode", "US");
+    auto size_of = [](const menu::MenuScene& sc, const menu::Element& e) {
+        return e.image && e.image->image < sc.images().size() ? std::make_pair(sc.images()[e.image->image].width, sc.images()[e.image->image].height)
+                                                               : std::make_pair(0u, 0u);
+    };
+    const menu::flow::MenuSet::PageRef lg = set.page("r/beginner/beginner");
+    CHECK(lg && lg.flow);
+    if (!lg || !lg.flow) return;
+    const menu::Element* strip = nullptr;
+    for (const menu::Element& e : lg.layout().items)
+        if (e.name == "Xmy_events_hatch_0500") strip = &e;
+    CHECK(strip && size_of(*lg.scene, *strip) == std::make_pair(204u, 108u));
+    if (strip)
+        for (const menu::Element& a : strip->alt) CHECK(size_of(*lg.scene, a) == std::make_pair(204u, 108u)); // (its focused look too)
+    std::string m;
+    for (const menu::MblItem& it : lg.flow->items)
+        if (it.name == "Xmy_events_hatch_0500") m = it.str40;
+    bool flyer = false;
+    for (const menu::Layer& l : lg.layout().layers)
+        if (l.name == m)
+            for (const std::vector<menu::Element>* v : {&l.elements, &l.widgets})
+                for (const menu::Element& e : *v)
+                    if (e.image && e.w >= 600 && e.h >= 400) flyer = size_of(*lg.scene, e) == std::make_pair(640u, 448u);
+    CHECK(!m.empty() && flyer);
+    // The sprint (Custom Events): no picture, no icon.
+    const menu::flow::MenuSet::PageRef cu = set.page("r/custom/custom");
+    CHECK(cu);
+    if (cu)
+        for (const menu::Element& e : cu.layout().items)
+            if (e.name == "Xmy_events_sprint_0001") CHECK(!e.image);
+}
+
 TEST(mod_event_disc_results) {
     Disc* disc = test_disc();
     if (!disc) SKIP("needs GT3R_DISC");
@@ -334,7 +408,7 @@ TEST(mod_event_disc_results) {
         CHECK(paints[i] == (ch.entrants[i] == "vitz_euro_00" ? 2 : -1));
     // A race with its own lineup draws it the same way, its paint with it.
     std::vector<int> drawn;
-    CHECK(gt.pick_opponents("Xmy_events_sprint_0002", race_info_random(), &drawn) == std::vector<std::string>({"r34_gtr_v_99"}));
+    CHECK(gt.pick_opponents("Xmy_events_sprint_0002", "go_race", race_info_random(), &drawn) == std::vector<std::string>({"r34_gtr_v_99"}));
     CHECK(drawn == std::vector<int>({1}));
     const s64 credits = gt.state().credits;
     game::Award a;
@@ -405,7 +479,7 @@ TEST(gtmode_pool_paints_disc) {
         ++races;
         GameRandom rng{GameRandom::kBootSeed};
         std::vector<int> paints;
-        const std::vector<std::string> field = gt.pick_opponents(e.label, rng, &paints);
+        const std::vector<std::string> field = gt.pick_opponents(e.label, "go_race", rng, &paints);
         CHECK(!fixed && paints.empty());
         CHECK(gt.pool_paints(e.label, field).empty());
     }
@@ -464,10 +538,329 @@ TEST(mod_event_disc_tunes_pools) {
     CHECK(gt.rules("Xmy_events_sprint_0001")->cars == 4);
     CHECK(gt.rules("Xmy_events_sprint_0002")->cars == 2);
     GameRandom rng{GameRandom::kBootSeed};
-    const std::vector<std::string> drawn = gt.pick_opponents("Xmy_events_sprint_0001", rng);
+    const std::vector<std::string> drawn = gt.pick_opponents("Xmy_events_sprint_0001", "go_race", rng);
     CHECK(drawn.size() == 3);
     for (const std::string& d : drawn)
         CHECK(std::any_of(sprint->def.field.begin(), sprint->def.field.end(), [&](const data::ModEventCar& c) { return c.label == d; }));
     // The tuned car races as built: its spec is the variant's.
     CHECK(race::exact_equipment(db, {"Xmy_events_sprint_hot_vitz"}).has_value());
+}
+
+// More opponents than the pool has (issue 417): a one-make race from a pool of one car. GT3's draw repeats its cars once
+// every entry is taken; each repeat keeps its entry's paint.
+TEST(mod_event_disc_one_make) {
+    Disc* disc = test_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    EventWorld w = event_world(*disc);
+    CHECK(w.error.empty());
+    data::ModEventDef def;
+    def.id = "one_make", def.mod = "my_events", def.title = "One make";
+    def.field = {{"vitz_euro_00", 0xFFFFFFFFu}, {"r34_gtr_v_99", g_r34_1}};
+    data::ModEventRace one;
+    one.course = "trialmt", one.laps = 1, one.cars = 5, one.opponents = {{"r34_gtr_v_99", g_r34_1}};
+    data::ModEventRace two;
+    two.course = "midfield", two.laps = 1, two.cars = 5; // the field's two cars
+    data::ModEventRace plain;
+    plain.course = "midfield", plain.laps = 1; // no count: as many as the pool has
+    def.races = {one, two, plain};
+    std::string err;
+    CHECK(data::add_mod_event(w.data->db, def, &err));
+    w.data->db.rebuild();
+    game::GtMode gt(w.data);
+    CHECK(gt.rules("Xmy_events_one_make_0001")->cars == 6);
+    CHECK(gt.rules("Xmy_events_one_make_0002")->cars == 6);
+    CHECK(gt.rules("Xmy_events_one_make_0003")->cars == 3);
+    for (u32 seed = 1; seed < 50; ++seed) {
+        GameRandom rng{seed};
+        std::vector<int> paints;
+        CHECK(gt.pick_opponents("Xmy_events_one_make_0001", "go_race", rng, &paints) == std::vector<std::string>(5, "r34_gtr_v_99"));
+        CHECK(paints == std::vector<int>(5, 1));
+        CHECK(gt.pool_paints("Xmy_events_one_make_0001", std::vector<std::string>(5, "r34_gtr_v_99")) == std::vector<int>(5, 1));
+        const std::vector<std::string> drawn = gt.pick_opponents("Xmy_events_one_make_0002", "go_race", rng);
+        CHECK(drawn.size() == 5);
+        // Both cars in the first two draws, then either.
+        CHECK(std::set<std::string>(drawn.begin(), drawn.begin() + 2) == std::set<std::string>({"vitz_euro_00", "r34_gtr_v_99"}));
+        for (const std::string& d : drawn) CHECK(d == "vitz_euro_00" || d == "r34_gtr_v_99");
+    }
+}
+
+// A race with its grid as listed: the pool's cars in its order, from its top again past its end, each in its entry's paint.
+TEST(mod_event_disc_listed_grid) {
+    Disc* disc = test_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    EventWorld w = event_world(*disc);
+    CHECK(w.error.empty());
+    data::ModEventDef def;
+    def.id = "listed", def.mod = "my_events", def.title = "Listed";
+    def.field = {{"r34_gtr_v_99", g_r34_1}, {"vitz_euro_00", 0xFFFFFFFFu}, {"no_such_car_here", 0xFFFFFFFFu}, {"demio_glx_00", 0xFFFFFFFFu}};
+    data::ModEventRace listed;
+    listed.course = "midfield", listed.laps = 1, listed.cars = 5, listed.grid = 1, listed.place = 2;
+    data::ModEventRace drawn = listed;
+    drawn.grid = 0;
+    def.races = {listed, drawn};
+    std::string err;
+    CHECK(data::add_mod_event(w.data->db, def, &err));
+    w.data->db.rebuild();
+    game::GtMode gt(w.data);
+    const data::ModEvent* me = w.data->db.mod_event("Xmy_events_listed_0001");
+    CHECK(me && me->race_of("Xmy_events_listed_0001") && me->race_of("Xmy_events_listed_0001")->place == 2);
+    CHECK(me && me->race_of("Xmy_events_listed_0002") && me->race_of("Xmy_events_listed_0002")->grid == 0 && !me->race_of("Xother_0001"));
+    const std::vector<std::string> order = {"r34_gtr_v_99", "vitz_euro_00", "demio_glx_00", "r34_gtr_v_99", "vitz_euro_00"};
+    bool drawn_differs = false;
+    for (u32 seed = 1; seed < 20; ++seed) {
+        GameRandom rng{seed};
+        std::vector<int> paints;
+        CHECK(gt.pick_opponents("Xmy_events_listed_0001", "go_race", rng, &paints) == order);
+        CHECK(paints.size() == 5 && paints[0] == 1 && paints[3] == 1 && paints[1] == -1);
+        drawn_differs = drawn_differs || gt.pick_opponents("Xmy_events_listed_0002", "go_race", rng) != order;
+    }
+    CHECK(drawn_differs); // (GT3's draw: in its own order)
+    // Quick race's launch of the race (public issue 569) lines up the same field.
+    std::vector<u32> ids;
+    const data::Event* ev = w.data->db.event("Xmy_events_listed_0001");
+    CHECK(ev && race::listed_opponents(w.data->db, *ev, 5, &ids) == order);
+    CHECK(ids.size() == 5 && ids[0] == g_r34_1 && ids[3] == g_r34_1 && ids[1] == 0xFFFFFFFFu);
+}
+
+// The prize cars (public issues 473 / 474), the points (472), the start (483) and the tire wear (503): the file's
+// new keys, and the older prize_car's.
+TEST(mod_event_parse_roulette_points_start_wear) {
+    std::string err;
+    std::vector<std::string> warns;
+    const char* text = R"(
+[event]
+title = Endurance
+championship = yes
+prize_cars = r34_gtr_v_99:3, vitz_euro_00, r34_gtr_v_99, demio_glx_00, mira_tr_xx_avar_97
+points = 20, 15, 12, 10, 8, 6, 4, 3, 2, 1, 5000
+[race1]
+course = rome
+start = rolling
+tire_wear = on
+[race2]
+course = midfield
+start = standing
+tire_wear = off
+[race3]
+course = trialmt
+)";
+    auto d = data::parse_mod_event(text, "endurance", &err, &warns);
+    CHECK(d.has_value());
+    if (!d) return;
+    CHECK(d->prize_cars.size() == 4 && d->prize_cars[0].car == "r34_gtr_v_99" && d->prize_cars[0].paint == 3 &&
+          d->prize_cars[1].paint == -1 && d->prize_cars[3].car == "demio_glx_00");
+    CHECK(warns.size() == 1); // (the fifth prize car)
+    CHECK(d->points.size() == 11 && d->points[0] == 20 && d->points[9] == 1 && d->points[10] == data::ModEventDef::kMaxPointsValue);
+    CHECK(d->races[0].start == 1 && d->races[0].wear == 1 && d->races[1].start == 0 && d->races[1].wear == 0);
+    CHECK(d->races[2].start == -1 && d->races[2].wear == -1);
+    auto again = data::parse_mod_event(data::format_mod_event(*d), "endurance", &err);
+    CHECK(again.has_value());
+    if (!again) return;
+    CHECK(again->prize_cars.size() == 4 && again->prize_cars[0].paint == 3 && again->prize_cars[2].car == "r34_gtr_v_99");
+    CHECK(again->points == d->points);
+    CHECK(again->races[0].start == 1 && again->races[0].wear == 1 && again->races[1].start == 0 && again->races[1].wear == 0);
+    CHECK(again->races[2].start == -1 && again->races[2].wear == -1);
+    CHECK(data::format_mod_event(*d).find("tire_wear = on") != std::string::npos);
+    // Single races keep no points (only a championship scores them).
+    d->championship = false;
+    CHECK(data::format_mod_event(*d).find("points") == std::string::npos);
+    // The room for prize cars: four, one for single races of more than one race.
+    CHECK(d->prize_room() == 1);
+    d->races.resize(1);
+    CHECK(d->prize_room() == 4);
+}
+
+TEST(mod_event_parse_section) {
+    std::string err;
+    std::vector<std::string> warns;
+    const char* text = R"(
+[event]
+title = Sprints
+[race1]
+course = trialmt
+section = true
+section_start = 0.8
+section_finish = 0.25
+[race2]
+course = rome
+section = yes
+section_start = 0.5
+section_finish = 0.5
+[race3]
+course = midfield
+section_start = 0.3
+)";
+    auto d = data::parse_mod_event(text, "sprints", &err, &warns);
+    CHECK(d.has_value());
+    if (!d) return;
+    CHECK(d->races[0].section && d->races[0].section_start == 0.8f && d->races[0].section_finish == 0.25f);
+    CHECK(!d->races[1].section && warns.size() == 1); // (the same point: laps)
+    CHECK(!d->races[2].section);
+    const std::string out = data::format_mod_event(*d);
+    CHECK(out.find("section = true") != std::string::npos && out.find("section_start = 0.8") != std::string::npos);
+    auto again = data::parse_mod_event(out, "sprints", &err);
+    CHECK(again.has_value());
+    if (!again) return;
+    CHECK(again->races[0].section && again->races[0].section_start == 0.8f && again->races[0].section_finish == 0.25f);
+    CHECK(!again->races[1].section && !again->races[2].section);
+}
+
+TEST(championship_points_table) {
+    CHECK(race::championship_points(0) == 10 && race::championship_points(5) == 1 && race::championship_points(6) == 0);
+    const std::vector<int> own = {25, 18, 15, 12, 10, 8, 6, 4, 2, 1};
+    CHECK(race::championship_points(0, own) == 25 && race::championship_points(9, own) == 1 && race::championship_points(10, own) == 0);
+    std::vector<int> totals;
+    const std::vector<int> before = {0, 30, 0, 0, 0, 0, 0, 0};
+    const std::vector<size_t> order = race::total_points_order(before, totals, own);
+    CHECK(totals[1] == 48 && totals[7] == 4 && order[0] == 1 && order[1] == 0);
+}
+
+namespace {
+
+const char* kRoulette = R"(
+[event]
+title = Roulette Cup
+championship = yes
+prizes = 1000, 0, 0, 0, 0, 0
+prize_cars = {A}, {B}
+points = 1, 1, 1, 1, 1, 1, 9
+[field]
+opponents = {A}, {B}, {C}, {D}, {E}, {F}, {A}
+[race1]
+course = trialmt
+cars = 7
+start = rolling
+tire_wear = on
+[race2]
+course = super
+start = standing
+tire_wear = off
+)";
+
+const char* kOneRace = R"(
+[event]
+title = One Race
+prizes = 1000, 0, 0, 0, 0, 0
+prize_cars = {A}, {A}, {B}
+[field]
+opponents = {B}
+[race1]
+course = trialmt
+)";
+
+const char* kTwoRaces = R"(
+[event]
+title = Two Races
+prizes = 1000, 0, 0, 0, 0, 0
+prize_cars = {A}, {B}
+[field]
+opponents = {B}
+[race1]
+course = trialmt
+[race2]
+course = super
+)";
+
+// A template with {A}..{F} as cars of the open disc (any region: the car labels differ).
+std::string with_cars(std::string text, const std::vector<std::string>& cars) {
+    for (size_t k = 0; k < 6; ++k) {
+        const std::string key = std::string("{") + char('A' + k) + "}";
+        for (size_t i; (i = text.find(key)) != std::string::npos;) text.replace(i, key.size(), cars[k % cars.size()]);
+    }
+    return text;
+}
+
+// Six cars the disc's own GT Mode races field (dealer cars, so prize cars too).
+std::vector<std::string> disc_cars(Disc& disc) {
+    Vfs vfs(&disc.volume());
+    game::GtData plain;
+    plain.load([&vfs](const std::string& p) { return vfs.read(p); });
+    std::vector<std::string> cars;
+    for (const data::Event& e : plain.db.events())
+        if (!e.label.empty() && e.label[0] == 'G')
+            for (const std::string& l : e.entries) {
+                const data::CarVariant* v = plain.db.variant(l); // (pools hold variants: their cars)
+                const std::string car = v ? v->car : l;
+                if (cars.size() < 6 && plain.db.car(car) && std::find(cars.begin(), cars.end(), car) == cars.end()) cars.push_back(car);
+            }
+    return cars;
+}
+
+} // namespace
+
+// A race's start and tire wear are a disc race's bytes: an endurance race's rolling start and wear, a series race's
+// standing start and none; a race that asks for neither keeps its base race's.
+TEST(mod_event_disc_start_wear) {
+    Disc* disc = any_region_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    const std::vector<std::string> cars = disc_cars(*disc);
+    if (cars.empty()) SKIP("no GT Mode races on this disc"); // (GT Concept)
+    CHECK(cars.size() == 6);
+    if (cars.size() < 6) return;
+    EventWorld w = event_world(*disc, {{"roulette", with_cars(kRoulette, cars)}});
+    CHECK(w.error.empty());
+    const data::CarDatabase& db = w.data->db;
+    const data::Event* r1 = db.event("Xmy_events_roulette_0501");
+    const data::Event* r2 = db.event("Xmy_events_roulette_0502");
+    const data::Event* endurance = nullptr;
+    for (const data::Event& e : db.events())
+        if (!endurance && !e.label.empty() && e.label[0] == 'E' && e.bytes.size() >= 0x1F8) endurance = &e;
+    CHECK(r1 && r2 && endurance);
+    if (!r1 || !r2 || !endurance) return;
+    CHECK(r1->bytes[0x1F3] == 3 && r1->bytes[0x198] == 0 && endurance->bytes[0x1F3] == 3);
+    CHECK(std::equal(r1->bytes.begin() + 0x1BD, r1->bytes.begin() + 0x1C4, endurance->bytes.begin() + 0x1BD));
+    CHECK(r1->bytes[0x1BD] != 0); // (wear on: its maximum wear, physics §8.1; 21 on the GT3 discs)
+    CHECK(r2->bytes[0x1F3] == 2 && r2->bytes[0x1BD] == 0); // (off: a maximum of 0, as a race without wear has)
+    // The others keep their base race's: the Beginner championship's, standing and without wear.
+    if (const data::Event* h1 = test_disc() ? db.event("Xmy_events_hatch_0501") : nullptr) // (the NTSC-U disc's Beginner race)
+        CHECK(h1->bytes[0x1F3] == 2 && h1->bytes[0x1BD] == 0);
+    // The race information shows it as GT3 does its own: wear on, the start rolling.
+    game::GtMode gt(w.data);
+    std::optional<game::EventRules> r = gt.rules("Xmy_events_roulette_0501");
+    CHECK(r && r->cars == 8);
+}
+
+// Two or more prize cars: the roulette, on every championship win and every win of a one-race event; single races of
+// more than one race give one car, once. The points: the event's, past 6th too.
+TEST(mod_event_disc_roulette_points) {
+    Disc* disc = any_region_disc();
+    if (!disc) SKIP("needs GT3R_DISC");
+    const std::vector<std::string> cars = disc_cars(*disc);
+    if (cars.empty()) SKIP("no GT Mode races on this disc"); // (GT Concept)
+    CHECK(cars.size() == 6);
+    if (cars.size() < 6) return;
+    EventWorld w = event_world(*disc, {{"roulette", with_cars(kRoulette, cars)}, {"one", with_cars(kOneRace, cars)},
+                                       {"two", with_cars(kTwoRaces, cars)}});
+    CHECK(w.error.empty());
+    const game::PrizeSet* champ = w.data->prize_set("Xmy_events_roulette_0500");
+    const game::PrizeSet* one = w.data->prize_set("Xmy_events_one_0001");
+    const game::PrizeSet* two = w.data->prize_set("Xmy_events_two_0000");
+    CHECK(champ && champ->cars.size() == 2 && one && one->cars.size() == 3 && two && two->cars.size() == 1);
+    if (!champ || !one || !two) return;
+    game::GtMode gt(w.data);
+    CHECK(gt.points_table("Xmy_events_roulette_0501") == std::vector<int>({1, 1, 1, 1, 1, 1, 9}));
+    CHECK(gt.points_table("Xmy_events_two_0001").empty());
+    // A championship of 8 cars: the player 7th in both rounds (9 points each), the others 1 or none.
+    for (int title = 0; title < 2; ++title) {
+        CHECK(gt.start_championship("Xmy_events_roulette_0501"));
+        const size_t n = gt.state().championship.points.size();
+        CHECK(n == 8);
+        std::vector<int> order = {1, 2, 3, 4, 5, 6, 0, 7};
+        game::Award a = gt.record_round(6, order);
+        CHECK(gt.state().championship.points[0] == 9 && gt.state().championship.points[7] == 0);
+        a = gt.record_round(6, order);
+        CHECK(a.championship_over && a.champion);
+        CHECK(a.new_cars.size() == 1); // (every title: the roulette's set)
+        if (!a.new_cars.empty()) {
+            const std::string& car = gt.state().garage[size_t(a.new_cars[0])].car;
+            CHECK(car == cars[0] || car == cars[1]);
+        }
+    }
+    // A one-race event's roulette: every win.
+    for (int k = 0; k < 2; ++k) CHECK(gt.record_race("Xmy_events_one_0001", 0).new_cars.size() == 1);
+    // Two single races: one car, once.
+    gt.record_race("Xmy_events_two_0001", 0);
+    CHECK(gt.record_race("Xmy_events_two_0002", 0).new_cars.size() == 1);
+    gt.record_race("Xmy_events_two_0001", 0);
+    CHECK(gt.record_race("Xmy_events_two_0002", 0).new_cars.empty());
 }

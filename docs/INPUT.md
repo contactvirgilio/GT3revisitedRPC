@@ -32,8 +32,8 @@ generic HID joysticks, wheels and pedals. Devices hot-plug at any time.
 
 | Feature | How it is used |
 |---|---|
-| Rumble | DS2 large motor → low-frequency motor, small motor → high-frequency motor. In races, each player's **Rumble** (Settings → Rumble & feedback, `[playerN] rumble`) picks how the motors run: **GT3 original** (`gt3`) follows GT3's own vibration: each step's level (suspension movement, curbs under the front wheels, the front tires' drive and brake forces, wall hits) on the large motor as GT3 sends it (at most half strength), never the small motor; most controllers play its low levels much stronger than a DualShock 2, so it runs all the time there. **Modern** (`modern`) rumbles for what the car meets on both motors, so it is felt in both grips, with a lean: the body stronger on the large motor (the left grip), the tires on the small one (the right grip), the other motor at 35%, or 70% on a DualSense, whose motors play in separate grips where a split feels like a side. A wall or car hit pulses for 0.25 s by its speed change and off-road holds, leaning left; wheelspin, a slide (the tire squeal) and locked wheels hold, and curbs pulse at a rate that follows the speed, leaning right. **Auto** (`auto`, the default) is Modern on every controller. Either way, a car the AI drives, as after the finish, does not vibrate |
-| Phone vibration (Android, off by default) | `[player1] phone_vibration = on` (Settings → Rumble & feedback → Phone vibration): player 1's rumble on the device's own motor, only while the controls driving them have no rumble motor (built-in handheld controls, touch, a controller without motors). A controller that rumbles keeps it; the phone stays still |
+| Rumble | DS2 large motor → low-frequency motor, small motor → high-frequency motor. In races, each player's **Rumble** (Settings → Rumble & FFB, `[playerN] rumble`) picks how the motors run: **GT3 original** (`gt3`) follows GT3's own vibration: each step's level (suspension movement, curbs under the front wheels, the front tires' drive and brake forces, wall hits) on the large motor as GT3 sends it (at most half strength), never the small motor; most controllers play its low levels much stronger than a DualShock 2, so it runs all the time there. **Modern** (`modern`) rumbles for what the car meets on both motors, so it is felt in both grips, with a lean: the body stronger on the large motor (the left grip), the tires on the small one (the right grip), the other motor at 35%, or 70% on a DualSense, whose motors play in separate grips where a split feels like a side. A wall or car hit pulses for 0.25 s by its speed change and off-road holds, leaning left; wheelspin, a slide (the tire squeal) and locked wheels hold, and curbs pulse at a rate that follows the speed, leaning right. **Auto** (`auto`, the default) is Modern on every controller. Either way, a car the AI drives, as after the finish, does not vibrate |
+| Phone vibration (Android, off by default) | `[player1] phone_vibration = on` (Settings → Rumble & FFB → Phone vibration): player 1's rumble on the device's own motor, only while the controls driving them have no rumble motor (built-in handheld controls, touch, a controller without motors). A controller that rumbles keeps it; the phone stays still |
 | Impulse triggers (Xbox One/Series) | See Force feedback: the ABS on the brake's trigger, the edge of grip on the throttle's. On Windows only through SDL's RAWINPUT driver (see Xbox controllers) |
 | Player LEDs / light bars | Set to the player number |
 | Button labels | The UI shows Cross/Circle on PlayStation pads and A/B on Xbox pads |
@@ -51,8 +51,12 @@ is connected, never in VR builds). Left/Right changes it; Cross does nothing
 there. Auto takes a wheel SDL lists, then one known only by its forces,
 otherwise the first free gamepad, otherwise any other joystick (SDL also lists flight sticks and some
 keyboards, mice and macro pads as joysticks, so those never take a player's
-gamepad); Settings shows it as "Auto: <name>". A device chosen by name is used
-whatever its type.
+gamepad); Settings shows it as "Auto: <name>". A controller that drops out and comes
+back is its player's again, even if another gamepad stood in for it meanwhile. A device
+chosen by name is used whatever its type.
+
+The log says when a controller connects (over USB or Bluetooth, its ids, SDL's driver) and
+disconnects.
 
 The kind of device in use picks the buttons; players don't choose a layout:
 
@@ -74,7 +78,7 @@ keyboard: I/K/J/L = D-pad, O = Cross, U = Triangle, ; = Circle, H = Square,
 comma/period = L1/R1, N/M = L2/R2, ' = Start, / = Select. No default key is in
 both players' sets. (While driving with the modern layout the keyboard has its
 own race keys, below.) On any screen, F11 toggles fullscreen and F12 saves a
-screenshot.
+screenshot (into `screenshots/` in the save folder chosen in the settings).
 
 **Keyboard** (`keyboard = off`, hidden under Keyboard only) stops the keyboard
 also driving a player, except player 1 with buttons only the keyboard can
@@ -224,7 +228,7 @@ button and they show as **Right paddle**, **Left paddle** (and **Right paddle
 an action (Reverse, say) takes it off the one it had (shift); clearing Shift up
 or down, or rebinding it to another button, takes shift off the paddle.
 
-The **Settings** screen (Controls, Rumble & feedback and Touch pages) edits the
+The **Settings** screen (Controls, Rumble & FFB and Touch pages) edits the
 `[playerN]` controller/keyboard/race/rumble/steering curve keys and bindings (and `[player1]
 phone_vibration` on Android), every `[ffb]` key and every `[touch]` key
 described below, and applies them immediately.
@@ -250,7 +254,11 @@ steering_curve = 1.00  ; race steering = |x|^curve, 0.5..2.5 (see Race controls)
 wheel_steering_curve = 1.00 ; the same for a wheel
 steering_deadzone = 0.08 ; race steering's dead zone, 0..0.3 (see Race controls)
 wheel_steering_deadzone = 0.00 ; the same for a wheel
+clutch_grip = 1.00     ; how far the Clutch is pulled in where the clutch starts to grip, 0.05..1 (see Clutch pedal)
+clutch_engaged = 0.00  ; how far it is pulled in where the clutch is fully engaged, 0..0.95, below clutch_grip
 phone_vibration = off  ; Android, player 1 only: rumble on the device's own motor (see Native features)
+mouse_steering = off   ; computers: off | steer | pedals (see Mouse steering)
+mouse_steering_width = 0.50 ; the part of the window's width from full lock left to full lock right, 0.1..1
 
 [player1.bindings]     ; the menu pad, a gamepad's inputs ([player1.wheel.bindings], [player1.joystick.bindings])
 Cross  = pad.south
@@ -292,6 +300,7 @@ Circle Cross Square`, and the axes `LX LY RX RY`, optionally as halves
 | `joy.hat<N>.<up/down/left/right>` | Joystick hat direction |
 | `tilt[+/-]` | Controller roll from the accelerometer (±45° = full lock; turning clockwise = positive). On phones and tablets the reading is remapped to the current screen orientation; sensor jitter is smoothed (a 1€ filter) |
 | `mouse.<left/right/middle>` | Mouse button |
+| `mouse.x[+/-]`, `mouse.y[+/-]` | The cursor's place across the game's window (computers): −1 at the left / top edge, 0 in the middle, 1 at the right / bottom edge. `saturation=` sets how far from the middle counts as full |
 
 **Options** (after a source):
 
@@ -311,6 +320,22 @@ When several bindings target the same button, the strongest value wins.
 Axis contributions are summed and clamped. A binding whose source isn't there
 (device not connected, no such axis or button, a key while the keyboard
 doesn't drive the player) does nothing, whatever its options.
+
+## Mouse steering
+
+On a computer the mouse can steer races like a wheel (**Settings → Controls →
+Mouse steering**, `[playerN] mouse_steering`): the cursor's place across the
+game's window is the steering, its middle straight ahead. **Steer** (`steer`)
+steers only; **Steer + pedals** (`pedals`) also accelerates with the left
+button and brakes with the right one (ramped, like the keyboard's keys). It
+adds to the race controls in use, whatever the layout or controller: the
+stronger of the mouse and the other inputs wins. The menus never read it.
+**Mouse steering width** (`mouse_steering_width`, 0.1..1, default 0.5) is how
+much of the window's width the mouse crosses from full lock left to full lock
+right. The Steering curve applies to it, the Steering dead zone does not. While
+driving with it on, the cursor stays in view and can't leave the game's window
+(pausing lets it go). It reads the mouse only while the game's window has the
+focus.
 
 ## Race controls
 
@@ -338,7 +363,7 @@ is off controllers by default (under `gt3` the menu pad's R3 looks back in a
 race); bind it under the race controls in **Settings → Controls** if wanted. In time
 trials, free runs, machine tests and licence tests the controller's own Select (the
 menu pad's: Back / Select, Tab on the keyboard) shows or hides the ghost, as in the
-original.
+original; so does the [touch controls](#touch-controls-phones-and-tablets)' ghost button (ours).
 
 **Look around** (ours): the stick's direction is where the view
 turns (right: 90° right, pulled back: behind, pushed up: ahead), eased there
@@ -373,17 +398,18 @@ left stick moves the rear-view mirror, the wheel, a pinch or L2 / R2 size it.
 The panel's first row is the Anchor, what the camera hangs off: **Follows the
 car** (trails its turns, level, like the chase view), **Fixed to the car**
 (pitches and rolls with it), **Hood** (a seat on the hood that comes from the
-car body's own shape, so it lands on the bodywork of any car) or **Driver's
-seat** (at the driver's eye). On the Hood and the Driver's seat, the Fore/aft,
+car body's own shape, so it lands on the bodywork of any car), **Roof** (a seat
+just over the roof behind the windshield, found the same way) or **Driver's
+seat** (at the driver's eye). On the Hood, the Roof and the Driver's seat, the Fore/aft,
 Sideways and Height sliders nudge the seat (Sideways at 0 is dead center) and
 drags on the picture only aim the view. **Body roll** is how much the view
 rolls with the car's body roll in corners, 0% keeping the horizon level; while
 it is selected the frozen car rocks so its effect shows (following the car is
 always level). **Tilt** is a fixed tilt of the view. **Your car: Shown** draws
 the car but fades it out while a camera on or in the car looks back across it,
-and back in after; Hidden gives GT3's floating in-car look. **Reset** puts the
+and back in after (not on the Roof, which looks back over the roof); Hidden gives GT3's floating in-car look. **Reset** puts the
 camera back where its anchor starts (the chase view, over the roof, the hood's
-center seat, the driver's eye); Reset rotation turns it straight along the car
+center seat, the roof's seat, the driver's eye); Reset rotation turns it straight along the car
 and takes out its tilt, keeping how far it looks up or down; Undo changes goes
 back to how it was when the editor opened.
 
@@ -437,6 +463,68 @@ cut to a new shot instead (presentation §G3). On a quick menu's main page,
 Triangle or Square leave at once as its EXIT, except in championships
 (presentation §C2).
 
+### Clutch pedal
+
+Ours: GT3 works the clutch for the driver (physics §2.4). Bind **Clutch** (Settings →
+Controls, the race controls' **clutch and H-pattern shifter** rows; `Clutch` in
+`[playerN.race]`) to a wheel's clutch pedal, a trigger or a button, and in MT you work
+it yourself; nothing is bound by default, and in AT it does nothing.
+
+- Pressed home, the clutch is open: the engine revs freely and the gears change
+  without the shift's throttle cut and blip.
+- Off home it slips, passing up to 1.5 times the engine's full-throttle torque as the
+  pedal comes up, and locks once the engine and wheels turn together. A locked clutch
+  slips again when the engine's torque is more than the pedal lets it carry.
+- So you pull away yourself: hold the revs and let the pedal out. GT3's launch at a
+  set rpm is gone.
+- It takes up gradually: as the engine nears the speed the clutch is pulling it to, the
+  clutch eases off (over about 0.15 s of the engine's own inertia), so the lock comes
+  without a jolt.
+- The engine never stalls: letting the pedal out with too few revs, the clutch passes
+  no more than keeps the engine at idle, and the car pulls away on the engine's own
+  torque. Below idle a locked clutch slips; it locks again about 50 rpm above idle.
+- Shifting without it still works, as GT3's clutchless shift.
+- The handbrake no longer opens the clutch for you, as GT3's does on cars whose driven
+  axle is the rear: pull it alone and the engine keeps driving against it; press the clutch
+  with it for GT3's handbrake turn.
+
+**Clutch starts to grip at** and **Clutch fully engaged at** (Settings → Controls,
+under the **Clutch** row once one is bound; `clutch_grip` and `clutch_engaged` in `[playerN]`) set
+where on the pedal's or trigger's travel the clutch takes up, each as how far it is
+pulled in (0% released, 100% all the way). Pulled in further than the grip point the
+clutch is fully disconnected; let out past the engaged point it is fully connected and
+the trigger changes nothing more; between the two it slips. Setting one past the other
+pushes the other along (they stay at least 5% apart). The defaults (100%, 0%) use the
+whole travel. A trigger usually feels better with margins at both ends, for example
+grip at 75% and engaged at 25%. The race records the clutch after these, so a replay
+plays back the same whatever they are later.
+
+The race records the pedal with each frame (race record version 9, which older versions
+don't read). Online, the others' games see the car
+through its states; its frames reach them without the pedal.
+
+### H-pattern shifter
+
+Ours: GT3's gearbox only shifts one gear up or down (R2 / L2) and has no neutral, so
+a wheel's gated shifter gets race controls of its own: **Gear 1** to **Gear 7** and
+**Gear R** (Settings → Controls, the race controls' **H-pattern shifter** rows;
+`Gear1` .. `Gear7`, `GearR` in `[playerN.race]`). Nothing is bound by default, and
+any button or key can stand in for a gate. They work in MT; in AT they do nothing.
+
+- A gear's gate: the race presses R2 or L2 for the player, every other frame (GT3's
+  shift lock-out takes a release between two shifts), until the car is in that
+  gear: 2nd to 5th is three up-shifts in 0.1 s. A gate above the car's top gear is
+  its top gear. While a gate drives the gearbox, the player's own shift buttons
+  are ignored.
+- **Gear R**: while it is held, the throttle drives the reverse input (Triangle),
+  GT3's reverse in MT, so the throttle backs the car up.
+- Neutral (no gate): the car keeps its gear, and R2 / L2 shift as ever. A gear
+  chosen with a gate is still reached after the gate is let go, so a button tapped
+  once selects its gear; reverse lasts only while its gate is held.
+
+The race reads (and records) the shifts as pad presses, as a DualShock 2 would
+make them, so replays play them back (`src/race/h_shifter.h`).
+
 ### Song controls
 
 Ours, with the [player's own music](MUSIC.md) or the disc's: in a
@@ -448,9 +536,11 @@ again before new ones come from the playlist. They work three ways:
 
 - **Chords** (Settings → Controls → Player N song controls; none by default):
   one to four inputs held together, the last one pressed fires it. A chord is
-  keys, or one controller's buttons, triggers and stick directions; it may share
-  inputs with other controls, which then also do their own thing (Select + R1
-  also changes the view). Cross on the row, then hold the inputs and let go;
+  keys, or one controller's buttons, triggers and stick directions. Once it fires,
+  its inputs do nothing else until each is let go: R1 + D-pad Left skips a song
+  without steering. The inputs pressed before the last one still do their own
+  thing until then, so start a chord with one that does nothing in a race (on
+  the Modern layout, RB or Select). Cross on the row, then hold the inputs and let go;
   Square adds another chord, Select (Delete) clears the highlighted column.
   Saved per player:
 
@@ -473,7 +563,7 @@ hidden with Song on the pause screen off).
 
 ## Force feedback (`ffb`)
 
-**Settings → Rumble & feedback** holds each player's **Rumble**, **Phone
+**Settings → Rumble & FFB** holds each player's **Rumble**, **Phone
 vibration** (Android, player 1) and **Test rumble**, then these effects for all
 players under **Triggers and wheels**.
 
@@ -483,7 +573,7 @@ force, impacts, the edge of grip under throttle) and each player's device turns 
 
 | Device | Effect |
 |---|---|
-| DualSense (PS5) | Adaptive triggers. The one bound to the brake (Square): resistance after 20 % of travel, lighter at low speed; an 18 Hz vibration while the ABS is working, by its level from zero. The one bound to the throttle (Cross): a 35 Hz vibration as the driven wheels near the edge of their grip, by the traction level from zero. Both sent in one packet with `SDL_SendGamepadEffect`, only when an effect changes (SDL's trigger rumble does nothing on a DualSense). The packet carries the motors' rumble as SDL's own packets do: without it the controller switches back to its audio haptics and the rumble stops until the next change. A DualSense plays the small motor (the right grip) much lighter than the large one, so its level is sent 1.75 times stronger (at most full; `dualsense_rumble`), and Modern's lean is milder there (see Rumble) |
+| DualSense (PS5) | Adaptive triggers. The one bound to the brake (Square): resistance after 20 % of travel, lighter at low speed; an 18 Hz vibration while the ABS is working, by its level from zero. The one bound to the throttle (Cross): a 60 Hz buzz as the driven wheels near the edge of their grip, by the traction level in eighths, up to `throttle_buzz` at full (half by default; a higher buzz and a lighter one move the trigger, and so the throttle, less). The level the buzz follows rises in a tenth of a second and falls in a quarter, starts at an eighth, and stays on until the traction level has been zero for 0.3 s: at a tire's best the level flickers on and off tick to tick, and each start of the buzz would kick the trigger. Both sent in one packet with `SDL_SendGamepadEffect`, only when an effect changes (SDL's trigger rumble does nothing on a DualSense). The packet carries the motors' rumble as SDL's own packets do: without it the controller switches back to its audio haptics and the rumble stops until the next change. A DualSense plays the small motor (the right grip) much lighter than the large one, so its level is sent 1.75 times stronger (at most full; `dualsense_rumble`), and Modern's lean is milder there (see Rumble) |
 | Xbox One/Series | Impulse triggers (`SDL_RumbleGamepadTriggers`), each level played as 0.3 + 0.7 × the level: the small motors hardly turn at the bottom of their range. The brake's throbs at 10 Hz while the ABS is working, between that and 40 % of it (not on and off: a short pulse ends before the motor has spun up); the throttle's holds the traction level |
 | Wheels with force feedback | SDL haptics: GT3's own steering-wheel force as a constant force, sent at each of its 1/127 steps, over a spring, shaped by **Wheel force** (below). The wheel's own autocentre is switched off while driving. Such a wheel gets no DS2 rumble: SDL's joystick rumble on Windows (DirectInput) and macOS resets the wheel's force feedback when it starts, which removed these effects at the start of every race (issue 119) |
 
@@ -507,7 +597,7 @@ the pedal up to half travel, and none shows while the computer drives. On the
 disc's recorded time trial laps it shows for about a sixth of the time on
 throttle.
 
-**Wheel force** (`[ffb] wheel_mode`, Settings → Rumble & feedback):
+**Wheel force** (`[ffb] wheel_mode`, Settings → Rumble & FFB):
 
 | | GT3 original | Modern (`auto`) |
 |---|---|---|
@@ -543,6 +633,7 @@ steering = 1.00        ; steering force, 0..1
 spring = 0.60          ; centring spring, 0..1 (Modern: at speed)
 understeer = 0.50      ; Modern: force taken off at full understeer, 0..1
 trigger_force = 0.60   ; DualSense brake resistance, 0..1
+throttle_buzz = 0.50   ; DualSense throttle buzz at the edge of grip, 0..1 (0: none)
 invert = off           ; flip the wheel's steering force if it pulls the wrong way
 ```
 
@@ -570,12 +661,13 @@ Each screen picks a layout:
 | Layout | Controls |
 |---|---|
 | Menu (default) | D-pad (slide between directions), Cross / Circle / Square / Triangle, L1, R1, Select, Start. Taps away from the controls go to the screen underneath |
-| Driving (race screen, while racing; its pause and quick menus use Menu) | Steering zone on the left half: put a finger down anywhere and drag sideways (the touch-down point is centre). With `steering = buttons`, Left and Right buttons in the bottom corner instead (a thumb can rock from one to the other): they press the race pad's D-pad, so the car steers as GT3 steers with a DualShock 2's D-pad (full lock, turned in at its slow digital rate and let back faster). Gas (Cross) and brake (Square) pedals on the right: the higher the finger on the pedal, the more pressure; a finger can slide from brake to gas. Shift up / down above the pedals, reverse above shift up, handbrake (Circle) left of the brake, and pause (Start) and camera at the top; they press the race pad's buttons, so they work with any [race layout](#race-controls). Reverse is GT3's own reverse (Triangle): hold it to back up (it takes over from the gas while held, as in GT3), then press the gas to drive forward again. It sits out of the way of the thumb on the pedals (on 20:9 phones in the side bar, clear of the lap times), and only a finger put down on it reverses: a thumb sliding onto it never does, and one on it can slide on to the pedals. Where the screen is too short for it above shift up (the largest control sizes), it sits above the handbrake. Left of pause, Previous / Next song (the [song controls](#song-controls)): hidden until shown in the layout editor. A finger put down on the open screen, at least 20 units from every control (with tilt steering the steering zone is open screen), looks around (`look = drag`; Settings → Touch → Look around): drag sideways to turn the view, 96 units (15 % of the 640-unit width) for 90°, twice that for behind; lift it and the view turns back ahead |
+| Driving (race screen, while racing; its pause and quick menus use Menu) | Left and Right buttons in the bottom corner (a thumb can rock from one to the other; `steering = buttons`, the default): they press the race pad's D-pad, so the car steers as GT3 steers with a DualShock 2's D-pad (full lock, turned in at its slow digital rate and let back faster). With `steering = drag`, a steering zone on the left half instead: put a finger down anywhere and drag sideways (the touch-down point is centre). Gas (Cross) and brake (Square) pedals on the right: the higher the finger on the pedal, the more pressure; a finger can slide from brake to gas. Shift up / down above the pedals, reverse above shift up, handbrake (Circle) left of the brake, and pause (Start), camera and look back (REAR: L1, held) at the top; they press the race pad's buttons, so they work with any [race layout](#race-controls). Reverse is GT3's own reverse (Triangle): hold it to back up (it takes over from the gas while held, as in GT3), then press the gas to drive forward again. It sits out of the way of the thumb on the pedals (on 20:9 phones in the side bar, clear of the lap times), and only a finger put down on it reverses: a thumb sliding onto it never does, and one on it can slide on to the pedals. Where the screen is too short for it above shift up (the largest control sizes), it sits above the handbrake. Left of pause, Previous / Next song (the [song controls](#song-controls)): hidden until shown in the layout editor. A finger put down on the open screen, at least 20 units from every control (with tilt steering the steering zone is open screen), looks around (`look = drag`; Settings → Touch → Look around): drag sideways to turn the view, 96 units (15 % of the 640-unit width) for 90°, twice that for behind; lift it and the view turns back ahead |
+| Photo (a paused replay's photo mode; ours) | A left stick in the bottom-left corner (the pad's left stick: drag the knob, out to its rim for full speed) moves the camera; UP / DOWN on the right (R2 / L2) raise and lower it, ROLL L / ROLL R beside them roll it while held; BACK (Circle), MENU (the camera menu: follow setting, shutter, aperture, aspect, orientation and grid, each row between < and >) and SAVE (Cross) along the top. No D-pad. The crosshair in the centre is a button: held for half a second it focuses where it points (it flashes red when focused). One finger elsewhere on the open screen aims the view, the picture following the finger; two fingers pinch to zoom. Like a replay's, the controls fade off the picture 3 s after the last touch, all but SAVE, which stays (a tap on it saves without bringing the others back) |
 
 ```ini
 [touch]
 mode = auto            ; auto | on | off
-steering = drag        ; drag | tilt (roll the device like a wheel) | buttons (Left / Right)
+steering = buttons     ; buttons (Left / Right) | drag | tilt (roll the device like a wheel)
 pedals = position      ; position | area (touch pressure/size, where the screen reports it) | full
 pedal_min = 0.35       ; pressure at the bottom of a pedal (position mode)
 steer_range = 0.14     ; drag distance for full lock, fraction of the screen width
@@ -609,8 +701,20 @@ Each changed control is one `[touch]` key, `drive.<control>` or
 
 | Layout | Controls |
 |---|---|
-| `drive.` | `gas`, `brake`, `up`, `down`, `handbrake`, `reverse`, `pause`, `camera`, `steer` (the steering buttons), `music` (Previous / Next song) |
+| `drive.` | `gas`, `brake`, `up`, `down`, `handbrake`, `reverse`, `pause`, `camera`, `steer` (the steering buttons), `music` (Previous / Next song), `extra` (an app's extra button, below), `ghost`, `line` (the ghost and racing line buttons, below) |
 | `menu.` | `dpad`, `buttons` (Cross, Circle, Square, Triangle), `l1`, `r1`, `select`, `start` |
+
+An app built on the engine may add one button of its own to the driving layout, above shift down
+(`TouchControls::set_extra_button`): held, it holds one of the app's extra controls
+(`input/extra_controls.h`) on player 1's pads, as a binding of that control does. GT3 has none.
+
+Two more buttons of the driving layout show or hide the ghost and the racing line, each there only
+while the run has one (`Screen::touch_switches`, `TouchControls::set_switches`). They sit at the
+screen's edge over the steering, the line's above the ghost's; one alone takes the upper place. Each
+is gray while what it switches is hidden. A finger sliding onto one presses nothing. GT3 has the
+ghost's, in time trials, free runs, machine tests and license tests once there is a ghost;
+its license tests' course line has no switch. An app reads them with
+`TouchControls::action_pressed` (`TouchAction::Ghost`, `TouchAction::Line`).
 
 The value is `[left|center|right <x> top|bottom <y>] [size <s>] [hidden|shown]`
 (`shown`: the song buttons, which are hidden by default, shown):
@@ -619,14 +723,16 @@ screen's centre line, + = right) and `y` in from the top or bottom edge of
 the area the controls keep to (the screen less a 14-unit margin, the cutout
 and the rounded corners; the game area is 640×360 units, 480×360 or the
 screen's shape with Settings → Display → Aspect ratio). Measured from the
-nearest edge, a layout carries over to screens of other shapes; a control
-that would not fit is moved back inside. Positions are for the right-handed
+nearest edge, a layout carries over to screens of other shapes. A moved
+control may go past that area, right up to the screen's edges (beside a
+punch-hole camera or into a rounded corner, issue 468); one that would go off
+the screen is moved back onto it. Positions are for the right-handed
 layout: `left_handed` mirrors a custom layout too. Controls without a key
 stay where the layout puts them.
 
 Controls anchor to the edges of the whole screen, not the letterboxed
 16:9 game area, so on wide (20:9) phones they move into the side bars and on
-16:10 tablets into the top and bottom bars. They keep clear of the display
+16:10 tablets into the top and bottom bars. The default layout keeps clear of the display
 cutout (`SDL_GetWindowSafeArea`) and, on phones, of the rounded screen
 corners (`TouchControls::set_insets`, fed by `App::safe_area_window()`).
 `opacity`, `size`, `left_handed` and the custom layout are previewed live on

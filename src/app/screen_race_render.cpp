@@ -4,15 +4,32 @@
 // (Race screen code map: docs/dev/RACE.md.)
 
 #include "app/screen_race_impl.h"
+#include "base/frame_clock.h"
+#include "platform/render_scale.h"
+#include "race/car_icon_camera.h"
 
 namespace gt3r::race_screen {
 
-// The car reflection map (GT3 renders the course around the focus car into a 256x256
-// sphere map every frame; we render a cube): course only, 0.8 m above the player's car,
-// scenery within 200 m. [video] car_reflections = off falls back to the sky/scenery gradient.
-bool RaceScreen::update_env_cube() {
-    if (!env_cube_on_ || !view_ || !course_scene_) return false;
-    const sim::Vec3& p = render_state_.position;
+// The car a view's reflection map is built around (GT3: the race's view car, the camera view's
+// target, race +0x8000+0x16D8, presentation §O): player 2's for the 2P lower / right half, else
+// the car the camera follows (a replay's or demonstration's followed opponent, or the player's).
+RaceScreen::MapCar RaceScreen::env_map_car(bool p2) const {
+    if (p2) return {render_state2_, 1};
+    const RaceField* f = exact_field();
+    if (f && field_ && replay_focus_ >= 0 && replay_focus_ < f->opponents())
+        return {opponent_view_state(replay_focus_),
+                2 + size_t(replay_focus_)};
+    return {render_state_, 0};
+}
+
+// The car reflection map (GT3 renders the course around the view car into a 256x256 sphere map
+// every frame, one per 2P half; we render a cube): course only, 0.8 m above that car, scenery
+// within 200 m. [video] car_reflections = off falls back to the sky/scenery gradient.
+bool RaceScreen::update_env_cube(bool p2) {
+    render::View3D* view = (p2 ? view2_ : view_).get();
+    if (!env_cube_on_ || !view || !course_scene_) return false;
+    const MapCar car = env_map_car(p2);
+    const sim::Vec3& p = car.state.position;
     render::Vec3 pos{p.x, p.y + 0.8f, p.z};
     env_items_.clear();
     const SunParams& e = sun_.params();
@@ -30,13 +47,14 @@ bool RaceScreen::update_env_cube() {
     // towards the viewer, tilted 15 degrees up).
     if (gt3_scene && point_lights_.active() && e.has_env && app_ && app_->gpu()) {
         std::vector<ReflectionDisc> discs =
-            point_lights_.reflection_discs(e, {p.x, p.y, p.z}, car_lamp_index(render_state_, 0));
-        render::Mat4 v = camera_.view();
+            point_lights_.reflection_discs(e, {p.x, p.y, p.z}, car_lamp_index(car.state, car.slot));
+        render::Mat4 v = (p2 ? camera2_ : camera_).view();
         render::Vec3 x{v.at(0, 0), v.at(0, 1), v.at(0, 2)}, y{v.at(1, 0), v.at(1, 1), v.at(1, 2)};
         render::Vec3 z = render::cross(x, y);
         const render::Vec3 basis[3] = {x, y * 0.966f - z * 0.259f, y * 0.259f + z * 0.966f};
-        reflection_discs_.update(*app_->gpu(), discs, pos, basis);
-        reflection_discs_.add_item(env_items_);
+        ReflectionDiscMesh& mesh = p2 ? reflection_discs2_ : reflection_discs_;
+        mesh.update(*app_->gpu(), discs, pos, basis);
+        mesh.add_item(env_items_);
     }
     render::DrawOptions o = draw_options();
     o.env_cube = nullptr;
@@ -49,7 +67,7 @@ bool RaceScreen::update_env_cube() {
         o.quantize_rgb5 = true;
         for (int i = 0; i < 3; ++i) o.clear[i] = 0;
     }
-    return view_->render_env_cube(pos, env_items_, o, 128) != nullptr;
+    return view->render_env_cube(pos, env_items_, o, 128) != nullptr;
 }
 
 // The rear-view mirror's place in `frame` (GT3: rect (200, 20) 240x64 of the 640 x 448 picture).
@@ -129,7 +147,7 @@ void RaceScreen::draw_mirror(App& app, Ui& ui, const SDL_FRect& frame, const ren
 }
 
 float RaceScreen::own_car_fade(bool blocks) {
-    const Uint64 now = SDL_GetTicksNS();
+    const Uint64 now = frame_clock::now_ns();
     const double dt = car_fade_ns_ ? std::min(double(now - car_fade_ns_) * 1e-9, 0.1) : 0.0;
     car_fade_ns_ = now;
     const float step = float(dt / kCarFade);
@@ -156,8 +174,23 @@ CarShadowParams RaceScreen::shadow_params() const {
     return p;
 }
 
-// A car picture for the 2P results panel (GT3: the car icon maker renders the car model):
-// the car's model from the front left on the panel's blue.
+// A car's chassis height (mm, table 3 +0x16), which the car icon maker centres the car by; 0 when unknown.
+float RaceScreen::icon_chassis_height(int car) {
+    const std::string& label = car == -1 ? car_.label
+                               : car == -2 ? (preset_.car2.empty() ? car_.label : preset_.car2) // (as the race built it)
+                               : exact_field() && car >= 0 && car < exact_field()->opponents() ? exact_field()->opponent_label(car)
+                                                                                               : std::string();
+    auto it = icon_heights_.find(label);
+    if (it != icon_heights_.end()) return it->second;
+    float h = 0;
+    if (const data::Car* c = db_.car(label))
+        if (auto ch = db_.chassis(c->parts[3])) h = float(ch->height_mm);
+    icon_heights_.emplace(label, h);
+    return h;
+}
+
+// A car picture (GT3: the car icon maker renders the car model, race::car_icon_camera): the event
+// display's gaps, the P.P. line and the results panel; on the 2P panel's blue, else on the bar.
 void RaceScreen::draw_car_icon(App& app, int car, const SDL_FRect& rc, size_t slot, bool on_bar) {
     if (rc.w <= 1 || rc.h <= 1 || !app.gpu()) return;
     const CarVisual* v = car == -1 ? car_visual_.get()
@@ -178,9 +211,15 @@ void RaceScreen::draw_car_icon(App& app, int car, const SDL_FRect& rc, size_t sl
         st.wheels[i].suspension = w.static_suspension;
         st.wheels[i].grounded = true;
     }
+    // The icon maker's level view from the front left, the car's middle on the axis; a car without a
+    // chassis record (none on the discs) by its wheel centres.
+    const float height_mm = icon_chassis_height(car);
+    race::CarIconCamera cam = race::car_icon_camera(height_mm > 0 ? height_mm : su->wheels[0].rest_center.y * 2000.0f);
     std::vector<render::DrawItem> items;
-    render::Vec3 eye{-3.6f, 1.4f, -4.4f};
-    v->add_items(items, st, *su, eye);
+    const render::Vec3 eye = cam.eye;
+    CarLook look;
+    look.lod = 0; // (as the icon maker draws it)
+    v->add_items(items, st, *su, eye, look);
     render::DrawOptions o;
     o.gt3_lighting = true;
     o.light_dir = {-0.4f, 0.8f, -0.5f};
@@ -188,8 +227,8 @@ void RaceScreen::draw_car_icon(App& app, int car, const SDL_FRect& rc, size_t sl
     for (int i = 0; i < 3; ++i) o.env_sky[i] = o.env_horizon[i] = o.env_ground[i] = 0.08f;
     o.clear[0] = 0.20f, o.clear[1] = 0.20f, o.clear[2] = 0.42f, o.clear[3] = 1.0f;
     if (on_bar) o.clear[3] = 0.0f; // 1P results: the car straight on the bar (the capture)
-    render::Mat4 view = render::look_at(eye, {0, 0.55f, 0}, {0, 1, 0});
-    render::Mat4 proj = render::perspective(0.42f, rc.w / rc.h, 0.1f, 50.0f);
+    render::Mat4 view = render::look_at(eye, cam.target, {0, 1, 0});
+    render::Mat4 proj = render::perspective(cam.fovy, cam.aspect, 0.1f, 50.0f);
     icon_views_[slot]->draw(app.renderer(), rc, view, proj, eye, items, o);
 }
 
@@ -210,6 +249,7 @@ int RaceScreen::car_lamp_index(const sim::VehicleState& s, size_t slot) const {
 // weakened by the car's dirt (the player's garage car; others are clean).
 CarLook RaceScreen::car_look(const sim::VehicleState& s, bool player, size_t slot) const {
     CarLook look;
+    look.slot = int(slot);
     const SunParams& e = sun_.params();
     const track::Track* rt = track_ ? track_->runtime() : nullptr;
     if (rt && e.has_env && point_lights_.active()) {
@@ -274,6 +314,56 @@ TyreSmoke::View RaceScreen::smoke_view(const CameraRig& c, float aspect, float f
     return v;
 }
 
+// The view's own car (its slot): player 2's in the second half, else the player's or a replay's followed opponent.
+size_t RaceScreen::own_slot(int seat) const {
+    const bool followed_player = !(field_ && replay_focus_ >= 0);
+    return seat == 1 ? 1 : followed_player ? 0 : 2 + size_t(replay_focus_);
+}
+
+// The LOD GT3 gives the car in `slot` (0 the player's, 1 player 2's, 2 + i opponent i) in a view (docs/specs/presentation.md
+// §U): the last in the mirrors, the first in the licence menu's box, else by its size on screen, the view's own car (a 2P
+// half's player's, a replay's followed one) at half the course's limit.
+void RaceScreen::set_car_lod(CarLook& look, size_t slot, ItemsView view, int seat) const {
+    look.lod_size = sun_.params().car_lod_size * (slot == own_slot(seat) ? 0.5f : 1.0f);
+    look.lod = view == ItemsView::Mirror || view == ItemsView::SplitMirror ? 2 : licence_view_ ? 0 : -1;
+}
+
+// How detailed this view's cars are. Photo mode, the video export and [video] car_detail = full: every car's nearest model in
+// every view, the mirrors and the wet road's reflection too. car_detail = high, the one-player race view: the game's level by
+// size on screen and more while the frame rate holds (render/detail_plan.h); the views whose frames it does not judge (a split
+// screen, a headset, Super Sampled PS2, scripted runs, the race behind a menu) and the mirrors keep the game's, as does
+// car_detail = original.
+void RaceScreen::plan_detail(const render::Vec3& eye, bool player, bool second, ItemsView view) {
+    all_nearest_ = photo_ || export_ || car_detail_ == render::CarDetail::Full;
+    if (view == ItemsView::Mirror || view == ItemsView::SplitMirror) return; // (the main view's plan stays)
+    render::DetailBudget* budget = app_ ? app_->detail_budget() : nullptr;
+    if (all_nearest_ || car_detail_ != render::CarDetail::High || view != ItemsView::Main || menu_view_ || !wheel_view_ ||
+        !view_ || !budget || ss_active()) {
+        detail_plan_.stop();
+        return;
+    }
+    const RaceField* f = exact_field();
+    detail_plan_.begin(*budget, {*app_->gpu(), *view_, eye, wheel_view_->view, wheel_view_->proj}, view_->stats().triangles,
+                       2 + (f ? size_t(std::max(f->opponents(), 0)) : 0));
+    const render::DetailView& dv = detail_plan_.view();
+    const float zoom = race::lens_zoom(wheel_view_->proj);
+    auto add = [&](size_t slot, const CarVisual* v, const sim::VehicleState& s) {
+        const render::Vec3 at{s.position.x, s.position.y, s.position.z};
+        if (!v || !dv.sees(at, 3.5f)) return;
+        CarLook look;
+        look.wheels = wheel_view_;
+        set_car_lod(look, slot, view, 0);
+        const int level = v->level(s, eye, look), copies = dv.far_copies();
+        detail_plan_.car(slot, zoom / std::max(render::length(at - eye), 0.1f), slot == own_slot(0), level == 0,
+                         level > 0 ? v->triangles(0, copies) : 0, level > 0 ? v->triangles(level, copies) : 0);
+    };
+    if (player) add(0, car_visual_.get(), render_state_);
+    if (second && field_ && field_->has_second()) add(1, car2_visual_ ? car2_visual_.get() : car_visual_.get(), render_state2_);
+    for (int i = 0; f && i < f->opponents() && size_t(i) < opp_visuals_.size(); ++i)
+        if (i != hidden_opponent_) add(2 + size_t(i), opp_visuals_[size_t(i)].get(), opponent_view_state(i));
+    detail_plan_.share_models();
+}
+
 // Draw items seen from `eye`: course, every car, the ghost.
 void RaceScreen::collect_items(const render::Vec3& eye, const sim::Vec3& right, bool player,
                                bool second, const TyreSmoke::View& smoke_v, ItemsView view, int seat) {
@@ -310,37 +400,50 @@ void RaceScreen::collect_items(const render::Vec3& eye, const sim::Vec3& right, 
     if (sun_.params().view_flags[size_t(mirror ? ItemsView::Mirror : view)] & 1) {
         billboards_.add_items(items_, cam_r, fade.solid());
         for (const race::SceneryFade::Group& g : fade.faded())
-            if (!g.nodes.empty()) billboards_.add_items(items_, cam_r, &g.nodes, g.weight);
+            if (!g.nodes.empty()) billboards_.add_items(items_, cam_r, &g.nodes, g.weight, g.leaving);
     }
     if (!mirror) { // the mirror draws no pylons (presentation §H2)
         const std::array<float, 3>& l = sun_.params().scene_light0_dir;
         pylons_.add_items(items_, eye, {l[0], l[1], l[2]});
     }
     player_items_[0] = player_items_[1] = items_.size();
+    plan_detail(eye, player, second, view);
+    const auto nearest = [this](size_t slot) { return all_nearest_ || detail_plan_.nearest(slot); };
     if (player) {
         CarLook look = car_look(render_state_, true, 0);
         look.lamp = brake_lamps_.factor(0); look.brake_now = brake_lamps_.now(0);
+        look.nearest = nearest(0);
+        set_car_lod(look, 0, view, seat);
         car_visual_->add_items(items_, render_state_, vehicle_->setup(), eye, look);
         player_items_[1] = items_.size();
+        detail_plan_.add_items(0, player_items_[0], player_items_[1]);
     }
     if (second && field_ && field_->has_second()) {
         const CarVisual* v2 = car2_visual_ ? car2_visual_.get() : car_visual_.get();
         CarLook look = car_look(render_state2_, false, 1);
         look.lamp = brake_lamps_.factor(1); look.brake_now = brake_lamps_.now(1);
+        look.nearest = nearest(1);
+        set_car_lod(look, 1, view, seat);
+        const size_t first = items_.size();
         v2->add_items(items_, render_state2_, field_->second_setup(), eye, look);
+        detail_plan_.add_items(1, first, items_.size());
     }
     if (const RaceField* f = exact_field()) // (the opponents on the course: a race's, a free practice's)
         for (int i = 0; i < f->opponents() && size_t(i) < opp_visuals_.size(); ++i)
             if (opp_visuals_[size_t(i)] && i != hidden_opponent_)
             {
-                sim::VehicleState os = interpolate(f->opponent_prev_state(i), f->opponent_state(i), step_.alpha());
+                sim::VehicleState os = opponent_view_state(i);
                 CarLook look = car_look(os, false, 2 + size_t(i));
                 look.lamp = brake_lamps_.factor(2 + size_t(i)); look.brake_now = brake_lamps_.now(2 + size_t(i));
+                look.nearest = nearest(2 + size_t(i));
+                set_car_lod(look, 2 + size_t(i), view, seat);
                 size_t first = items_.size();
                 opp_visuals_[size_t(i)]->add_items(items_, os, f->opponent_setup(i), eye, look);
+                detail_plan_.add_items(2 + size_t(i), first, items_.size());
                 if (f->opponent_ghost(i)) // online: a ghosted remote car (no contact)
                     for (size_t k = first; k < items_.size(); ++k) items_[k].alpha = 0.5f;
             }
+    detail_plan_.finish(items_);
     // The ghost (presentation §G11), live only, while Select's switch is on: a car of the race (a whole run's ghost car:
     // licence tests, time trials, machine tests; the free run's ghost car), drawn as the race draws it (not while the
     // computer drives it). The Analyzer's REPLAY: track B's lap in step with track A's.
@@ -352,17 +455,30 @@ void RaceScreen::collect_items(const render::Vec3& eye, const sim::Vec3& right, 
         size_t first = items_.size();
         CarLook ghost_look;
         ghost_look.instance = 1; // its own morph geometry (the car's is drawn this frame too)
+        // Its wheels as any car's not followed by the camera (brake parts, glow, the rims' spinning image); not the
+        // showroom rims' turned copies, whose MSAA samples the screen door below would cut into.
         ghost_look.wheels = wheel_view_, ghost_look.wheel_track = &ghost_wheel_track_;
+        ghost_look.spin_copies = false;
+        ghost_look.nearest = all_nearest_;
+        set_car_lod(ghost_look, size_t(-1), view, seat); // (no view's own car)
         car_visual_->add_items(items_, gs, su, eye, ghost_look);
-        for (size_t i = first; i < items_.size(); ++i) items_[i].alpha = 0.4f;
+        const u8 half = u8(1 + (frame_serial_ & 1)); // which half of each pixel's samples: swapped each frame
+        // GT3 draws the ghost car whole, with every pass the player's car has (shadow, body with its depth, glass, the
+        // reflection passes, wheels), on every other row of its 640 x 448 frame (GS SCANMSK, the rows' parity swapped
+        // each frame); the field it shows takes each line from two rows, so the ghost is half the picture's colour
+        // there, and its own hidden faces stay hidden. Ours: half its pixels, by the ordered dither.
+        constexpr float kGhostShare = 0.5f;
+        // With MSAA: half of each pixel's samples instead (DrawItem::half_samples), the halves swapped each frame as GT3
+        // swaps its rows; the dither is what draws without (View3D falls back to it).
+        for (size_t i = first; i < items_.size(); ++i) items_[i].fade = kGhostShare, items_[i].half_samples = half;
     };
     if (live_ghost && exact_field() && (whole_run_ghost() || (lap_ghost() && track_->lap_started())) &&
-        exact_ghost(*exact_field(), step_.alpha(), gs, &ghost_setup)) {
+        exact_ghost(*exact_field(), frame_alpha(), gs, &ghost_setup)) {
         add_ghost(*ghost_setup);
-    } else if (logger_ghost && analysis_ && exact_field() && exact_ghost(*exact_field(), step_.alpha(), gs, &ghost_setup)) {
+    } else if (logger_ghost && analysis_ && exact_field() && exact_ghost(*exact_field(), frame_alpha(), gs, &ghost_setup)) {
         add_ghost(*ghost_setup); // the Analyzer's race: track B's car, car 1 of the race
     } else if (logger_ghost && !logger_ghost_.empty()) {
-        const double ghost_t = (double(player_.tick()) - double(logger_begin_) + step_.alpha() - 1.0) * step_.step();
+        const double ghost_t = (double(player_.tick()) - double(logger_begin_) + frame_alpha() - 1.0) * step_.step();
         if (logger_ghost_.state_at(ghost_t, 1.0 / step_.step(), gs)) add_ghost(vehicle_->setup());
     }
     // The sparks after the cars, before the tyre smoke (presentation §L7): in the one-player view only.
@@ -370,8 +486,18 @@ void RaceScreen::collect_items(const render::Vec3& eye, const sim::Vec3& right, 
         if (const RaceField* f = exact_field())
             if (const sim::exact::ExactRace* r = exact_race_of(*f); r && r->has_sparks()) {
                 const CameraRig::Shot shot = camera_.shot();
-                sparks_.add_items(items_, r->sparks(), spark_view_, step_.alpha(), spark_shot_ && !(*spark_shot_ == shot));
+                sparks_.add_items(items_, r->sparks(), spark_view_, frame_alpha(), spark_shot_ && !(*spark_shot_ == shot));
                 spark_shot_ = shot;
+            }
+    // A later build's leaves, drawn in the sparks' pass (the particle manager draws both) with the sparks' view, lit by
+    // the course's Env0 car light 0 as the file has it (race/leaves.h).
+    if (spark_pass_ && !mirror && leaves_.loaded())
+        if (const RaceField* f = exact_field())
+            if (const sim::exact::ExactRace* r = exact_race_of(*f); r && r->sparks().leaves_on()) {
+                LeafLight light;
+                if (const SunParams& e = sun_.params(); e.has_env)
+                    light.dir = e.light_dir, light.ambient = e.light_ambient, light.diffuse = e.light_diffuse;
+                leaves_.add_items(items_, r->sparks(), frame_alpha(), spark_view_, light);
             }
     if (smoke_.loaded()) {
         render::Vec3 r = render::normalize(cam_r);
@@ -391,6 +517,13 @@ HudRun RaceScreen::hud_run() const {
                                        : HudRun::TimeTrial;
 }
 
+// The speedometer's top speed (presentation §D1): from the rev limit, the rear wheel radius, the
+// top gear and the final drive; 0 when the car has no gears.
+float hud_top_speed_kmh(const CarSetup& c) {
+    if (c.ratios.empty() || c.final_drive <= 0) return 0;
+    return c.limit_rpm / 60.0f * 2 * 3.14159f * c.wheels.radius[1] / (c.ratios.back() * c.final_drive) * 3.6f;
+}
+
 HudData RaceScreen::hud_data(int player) {
     HudData d;
     d.imperial = imperial_;
@@ -403,15 +536,21 @@ HudData RaceScreen::hud_data(int player) {
     d.rpm = s.engine_rpm;
     d.rev_limit_rpm = su.rev_limit_rpm;
     d.shift_rpm = su.upshift_rpm > 0 ? su.upshift_rpm : su.rev_limit_rpm - 500;
+    if (su.forward_gears == 1) d.shift_rpm = 0; // a single-speed car (an electric mod car) never shifts: none
     d.onboard = cam.incar_hud();
-    if (!car_.ratios.empty() && car_.final_drive > 0)
-        d.top_speed_kmh = car_.limit_rpm / 60.0f * 2 * 3.14159f * car_.wheels.radius[1] /
-                          (car_.ratios.back() * car_.final_drive) * 3.6f;
+    if (const float top = hud_top_speed_kmh(car_); top > 0) d.top_speed_kmh = top;
     d.player_x = s.position.x, d.player_z = s.position.z;
     d.has_turbo = su.has_turbo;
     d.boost = p2 ? field_->second_boost() : vehicle_->boost();
-    if (const RaceField* f = exact_field())
+    if (const RaceField* f = exact_field()) {
         for (int i = 0; i < f->opponents(); ++i) d.others.push_back({f->opponent_state(i).position.x, f->opponent_state(i).position.z});
+        if (const sim::exact::ExactRace* er = exact_race_of(*f))
+            if (const auto& m = er->section_marks()) {
+                d.section = true;
+                d.section_start_x = m->start_x, d.section_start_z = m->start_z;
+                d.section_finish_x = m->finish_x, d.section_finish_z = m->finish_z;
+            }
+    }
     if (field_) {
         if (field_->has_second()) {
             const sim::VehicleState& o = p2 ? render_state_ : render_state2_;
@@ -488,12 +627,20 @@ HudData RaceScreen::hud_data(int player) {
     d.mode = hud_mode(sel);
     if (preset_.hud_mode >= 0 && !hud_layout(HudMode(preset_.hud_mode)).empty()) d.mode = HudMode(preset_.hud_mode);
     d.live = !replaying_ && !attract_;
+    // A pod race's stop prompts, in the car message's place (the display's message draw, 0x1907F0: 0x10 "stop and pull
+    // the handbrake" in amber, 0x11 "go back to the stop area" in red). The disc's texts; where its text file has none
+    // (2001 Tokyo, whose program holds Japanese defaults), the English release's (Tokyo-Geneva's American English).
+    if (const int prompt = pod_prompt(p2 ? 1 : 0); prompt == 0x10 || prompt == 0x11) {
+        d.car_message = prompt == 0x10 ? race_text("RACEDISPLAY_PodSitDown", "Stop and pull your emergency brake", true)
+                                       : race_text("RACEDISPLAY_PodOverrun", "Return to STOP AREA", true);
+        d.car_message_red = prompt == 0x11;
+    }
     const LapList& laps = lap_lists_[p2 ? 1 : 0];
     d.lap_times.assign(laps.recent.begin(), laps.recent.end());
     d.laps_recorded = laps.count;
     // Total / Time: the recorded laps and the current one, the recorded ones alone once the
     // car has finished (a time trial's FAIL is no finish).
-    d.finished = p2 ? finished2_ : finished_ && !tt_failed_;
+    d.finished = p2 ? finished2_ : finished_ && !tt_failed_ && !pod_disqualified();
     d.total_time = d.finished ? laps.sum : laps.sum + std::max(0.0, d.lap_time);
     if (d.lap_time < 0 && !d.finished) d.total_time = laps.count > 0 ? laps.sum : -1;
     // Record Lap / P.P. / Fastest: the session's fastest lap driven (every car's in races, the
@@ -523,7 +670,7 @@ HudData RaceScreen::hud_data(int player) {
         // Flying start: START for 1 s from the signal at the line (presentation §B2).
         d.countdown = race_time_ - flying_go_t_ < 1.0 ? 0 : -1;
     }
-    // Free practice: the player's place among the field by best lap (the conductor's ranking, car + 0x1465).
+    // Free practice: the player's place among the field by best lap (the conductor's ranking 0x1F24C0, car + 0x1465).
     if (!field_ && free_run_)
         if (const RaceField* f = exact_field(); f && f->opponents() > 0) {
             d.cars = f->opponents() + 1;
@@ -638,6 +785,7 @@ render::DrawOptions RaceScreen::draw_options() const {
     // GT3's far plane (Env0 +0x20; CameraRig::gt3_far) is the race view's only draw distance.
     o.far_clip = camera_.gt3_far;
     o.draw_distance = o.far_clip > 0 ? 0 : 2500;
+    if (platform::is_mobile()) o.spin_copy_gap = 3.0f; // (showroom wheels: half the turned copies)
     o.fog = true;
     o.fog_start = 350;
     o.fog_end = 3000;
@@ -704,10 +852,14 @@ void RaceScreen::add_screen_passes(render::DrawOptions& o, const SDL_FRect& rect
     // only replays, demonstrations and the attract demo); over everything, the cars included.
     // Off unless the player turns it on ([video] heat_haze): in our sharp picture its lenses,
     // sliding across panning shots, read as jitter rather than the original's soft shimmer.
+    // Photo mode (ours): on when the replay's shot it opened on had it (photo_haze_; its free view
+    // is no shot of its own). Each of its renders draws the particles at its own time across the
+    // shutter (photo_time_, ticks from the last one stepped: each moved by its drift that far), so
+    // the photo's mean blurs the ripple as the shutter is long.
     haze_batch_.clear();
-    if (heat_haze_ && haze_.active() && cam.replay_haze()) {
+    if (heat_haze_ && haze_.active() && (cam.replay_haze() || (photo_ && photo_haze_ && cam.free_view()))) {
         const render::Mat4 proj = cam.projection(rect.w / rect.h);
-        haze_.lenses(cam.view(), proj, haze_lenses_);
+        haze_.lenses(cam.view(), proj, haze_lenses_, photo_time_.value_or(0.0f));
         add_haze_lenses(haze_batch_, haze_lenses_);
         o.haze = &haze_batch_;
         if (debug_ && !haze_lenses_.empty() && haze_log_++ % 10 == 0)
@@ -725,7 +877,9 @@ void RaceScreen::add_screen_passes(render::DrawOptions& o, const SDL_FRect& rect
 
 void RaceScreen::render_drive(App& app, Ui& ui) {
     app.note_race_scale();
-    upload_course_animations(); // once per frame
+    // Once per frame; photo mode's renders upload their own times' (photo_animate), and its
+    // finished photo draws nothing.
+    if (!(photo_ && photo_->still())) upload_course_animations();
     // The game area (App::aspect): 640 x 360 at 16:9, 480 x 360 at 4:3 (GT3's 4:3 picture),
     // the window's shape with fill.
     const float W = ui.width(), H = ui.height();
@@ -745,14 +899,23 @@ void RaceScreen::render_drive(App& app, Ui& ui) {
             float sx = menu_dst.w / 640.0f, sy = menu_dst.h / 448.0f;
             SDL_FRect box = licence_box ? SDL_FRect{menu_dst.x + 32 * sx, menu_dst.y + 58 * sy, 280 * sx, 210 * sy}
                                         : menu_dst;
+            // Concept's course license menu (without the pace car): its box on the right, (332, 62, 280, 242) of the
+            // Tokyo-Geneva program's 512-line frame (ShortmenuConceptLicenseRender, 0x1337F8).
+            if (licence_box && concept_menus())
+                box = {menu_dst.x + 332 * sx, menu_dst.y + 62.0f * 448.0f / 512.0f * sy, 280 * sx, 242.0f * 448.0f / 512.0f * sy};
             render::Vec3 eye = camera_.eye();
             const WheelView wv{camera_.view(), camera_.projection(box.w / box.h), eye, true, wheel_env_};
             wheel_view_ = &wv;
+            licence_view_ = licence_box, menu_view_ = true;
             spark_pass_ = true, spark_view_ = camera_.view();
             collect_items(eye, cam_right(camera_), !camera_.hides_car() && !camera_.body_blocks_view(), true,
                           smoke_view(camera_, box.w / box.h * CameraRig::kPixelAspect, camera_.fovy()));
             spark_pass_ = false;
+            licence_view_ = menu_view_ = false;
             wheel_view_ = nullptr;
+            // The car's reflection map around the box's car, every frame as in the race (without it
+            // the box showed none before a run, then the map of wherever the last run ended).
+            update_env_cube();
             render::DrawOptions bo = draw_options();
             if (!licence_box) apply_depth_of_field(bo); // (the licence box: GT3's 2P-style pass, none)
             view_->draw(ui.renderer(), box, camera_.view(), camera_.projection(box.w / box.h), eye, items_, bo);
@@ -798,6 +961,45 @@ void RaceScreen::render_drive(App& app, Ui& ui) {
         o.fixed_width = 640, o.fixed_height = 448;
         o.nearest = original_nearest_;
     }
+    if (photo_ && !split) {
+        // Photo mode's frame: the camera menu's aspect and orientation, the largest that fits, centred, black round
+        // it (the original resolution's 640 x 448 cut to it in the same proportion).
+        const float want = race::photo_frame_ratio(photo_aspect_, photo_orientation_);
+        SDL_FRect f = rect;
+        if (rect.w > rect.h * want) f.w = rect.h * want, f.x = rect.x + (rect.w - f.w) / 2;
+        else f.h = rect.w / want, f.y = rect.y + (rect.h - f.h) / 2;
+        if (original_res_) {
+            o.fixed_width = std::max(1, int(std::lround(640.0f * f.w / rect.w)));
+            o.fixed_height = std::max(1, int(std::lround(448.0f * f.h / rect.h)));
+        } else {
+            ui.fill(0, 0, W, H, Color{0, 0, 0, 255});
+        }
+        rect = f;
+    }
+    if (ss_active() && !split) {
+        // Super Sampled PS2: its size (GT3's 640 x 448 or 960 x 720) shown 4:3, the
+        // largest that fits, centred, black round it.
+        const float want = 4.0f / 3.0f;
+        SDL_FRect f = rect;
+        if (rect.w > rect.h * want) f.w = rect.h * want, f.x = rect.x + (rect.w - f.w) / 2;
+        else f.h = rect.w / want, f.y = rect.y + (rect.h - f.h) / 2;
+        ui.fill(0, 0, W, H, Color{0, 0, 0, 255});
+        const SsSize& sz = kSsSizes[ss_->size];
+        o.fixed_width = sz.width, o.fixed_height = sz.height, o.nearest = false;
+        rect = f;
+    }
+    if ((export_ || export_setup_) && !split) {
+        // The video's frame: its aspect, the largest that fits, centred, black round it; while
+        // recording, drawn at the video's own size (scaled to the screen).
+        const float want = export_ ? float(export_->width) / float(export_->height)
+                                   : float(export_settings_.width()) / float(export_settings_.height);
+        SDL_FRect f = rect;
+        if (rect.w > rect.h * want) f.w = rect.h * want, f.x = rect.x + (rect.w - f.w) / 2;
+        else f.h = rect.w / want, f.y = rect.y + (rect.h - f.h) / 2;
+        ui.fill(0, 0, W, H, Color{0, 0, 0, 255});
+        if (export_) o.fixed_width = export_->width, o.fixed_height = export_->height, o.nearest = false;
+        rect = f;
+    }
     frame_rect_ = rect;
     Uint64 t0 = SDL_GetPerformanceCounter();
 #if GT3R_XR
@@ -808,29 +1010,56 @@ void RaceScreen::render_drive(App& app, Ui& ui) {
     } else
 #endif
     {
+    // The video export draws several of a frame's renders in one app frame (export_batch: as many
+    // as keep the app frame near kExportFrameMs), so a present held to the display's rate (a GPU
+    // without a present mode free of vsync) does not hold each render to it; the screen shows the
+    // last. Photo mode and everything else: one.
+    // Super Sampled PS2: the frame's renders, as many as keep it at about 30 frames a second.
+    const bool ss = ss_active() && !split;
+    const int passes = export_ ? export_batch() : ss ? ss_begin_frame(app) : 1;
+    for (int pass = 0; pass < passes; ++pass) {
+    // Photo mode's accumulation: this frame's render at its own time while the shutter is open (the
+    // cars from photo_car_at, the sparks and ghost by frame_alpha), its view by the photo's mode, its
+    // projection nudged by its fraction of a pixel.
+    // (The video export builds its frames the same way: screen_race_export.cpp.)
+    const PhotoRender photo = export_ ? export_render() : ss ? ss_render() : photo_render();
+    const bool photo_add = photo.mode == render::DrawOptions::Accumulate::Add;
+    if (photo_add && export_) begin_export_render(photo.sample);
+    else if (photo_add && ss) begin_ss_render(photo.sample);
+    else if (photo_add) begin_photo_render(photo.sample);
+    // The car's reflection map after that: built around the car where this render draws it (and
+    // its lamp discs by this render's camera), so in an accumulation the reflections move with the
+    // car across the shutter as the course around it does, blurring with it.
+    // (The video export: the frame's Reflections setting times a frame, export_env_cube.)
     Uint64 h_e0 = SDL_GetTicksNS();
-    if (update_env_cube()) o.env_cube = view_->env_cube(), o.env_gt3_lookup = env_gt3_scene_;
+    const bool env_cube = photo_add && export_ ? export_env_cube() : photo_add && ss ? ss_env_cube() : update_env_cube();
+    if (env_cube) o.env_cube = view_->env_cube(), o.env_gt3_lookup = env_gt3_scene_;
     Uint64 h_e1 = SDL_GetTicksNS();
     hitch::env_ms = double(h_e1 - h_e0) / 1e6;
     render::Vec3 eye = camera_.eye();
-    // In-car view: own car not drawn; a replay's on-board car mount: the followed car not drawn.
-    // Ours: a custom camera whose car would block its view fades it out (and back in after);
-    // fully faded, it is not drawn.
+    // In-car view: own car not drawn; a replay's on-board car mount: the car it rides not drawn
+    // (the followed car, or the partner's for mode 2's on-board cut). Ours: a custom camera whose
+    // car would block its view fades it out (and back in after); fully faded, it is not drawn.
     const bool mount_in = camera_.replay_on_board();
     const float car_fade = own_car_fade(camera_.body_blocks_view());
     const bool hide_target = camera_.hides_car() || mount_in || car_fade <= 0;
     const bool followed_player = !(field_ && replay_focus_ >= 0);
-    const bool own_car = !(hide_target && followed_player);
-    const int hidden = hide_target && !followed_player ? replay_focus_ : -1;
+    // The car the camera rides: 0 the player's, i the opponent i - 1.
+    const int ridden = field_ && camera_.replay_on_partner() && onboard_partner_ >= 0 ? onboard_partner_
+                       : followed_player                                                ? 0
+                                                                                        : replay_focus_ + 1;
+    const bool own_car = !(hide_target && ridden == 0);
+    const int hidden = hide_target && ridden > 0 ? ridden - 1 : -1;
     hidden_opponent_ = hidden;
     // The wheels: GT3 blurs them in the 1P frame, not in the 2P halves (docs/formats/car_model.md
     // "Wheel spin blur").
-    const WheelView wv{camera_.view(), camera_.projection(rect.w / rect.h), eye, !split, wheel_env_};
+    const WheelView wv{camera_.view(), camera_.projection(rect.w / rect.h), eye, !split && spin_blur_on(), wheel_env_,
+                       split ? rect.h / H : 1.0f};
     wheel_view_ = &wv;
     spark_pass_ = !split, spark_view_ = camera_.view(); // (the split-screen halves draw none)
     collect_items(eye, cam_right(camera_), own_car, true,
                   smoke_view(camera_, rect.w / rect.h * CameraRig::kPixelAspect, camera_.fovy()), split ? ItemsView::Split : ItemsView::Main);
-    if (own_car && followed_player && car_fade < 1) // (drawn translucent, as the ghost car is)
+    if (own_car && followed_player && car_fade < 1) // (drawn translucent)
         for (size_t i = player_items_[0]; i < player_items_[1]; ++i) items_[i].alpha = std::min(items_[i].alpha, car_fade);
     spark_pass_ = false;
     wheel_view_ = nullptr;
@@ -845,7 +1074,9 @@ void RaceScreen::render_drive(App& app, Ui& ui) {
     ov.snapshot = dissolve_.snapshot;
     dissolve_.snapshot = false;
     ov.dissolve = dissolve_.weight();
-    ov.trail = trail_ ? std::floor(128.0f * director_.look().trail_weight()) / 128.0f : 0.0f;
+    // (None under Super Sampled PS2: its shutter is the motion blur, and each render would take
+    // the last frame's picture in again.)
+    ov.trail = trail_ && !ss ? std::floor(128.0f * director_.look().trail_weight()) / 128.0f : 0.0f;
     if (!split) apply_depth_of_field(ov);
     // The passes between the scene and the grade (the glare and lamp glows inside the picture, the
     // heat haze) and the vignette (presentation §L6).
@@ -854,47 +1085,80 @@ void RaceScreen::render_drive(App& app, Ui& ui) {
     const GlowCars glow = has_glows() ? glow_cars(own_car, true, hidden) : GlowCars{};
     add_screen_passes(ov, rect, camera_, sun_v, false, split, &glow);
     ov.guard_near = camera_.gt3_near();
-    view_->draw(ui.renderer(), rect, camera_.view(), camera_.projection(rect.w / rect.h), eye, items_, ov);
+    ov.accumulate = photo.mode;
+    ov.accumulate_quiet = ss && photo_add && !ss_->last; // (Super Sampled PS2: only its last render shows the mean)
+    render::Mat4 proj = camera_.projection(rect.w / rect.h);
+    if (photo_add) proj = proj * photo_shear_; // (the lens: its plane of focus kept in place)
+    if (photo_add && view_->pixel_width() > 0 && view_->pixel_height() > 0) // (clip space: 2 across the picture)
+        proj = render::translate({2.0f * photo.sample.dx / float(view_->pixel_width()),
+                                  2.0f * photo.sample.dy / float(view_->pixel_height()), 0}) * proj;
+    view_->draw(ui.renderer(), rect, camera_.view(), proj, eye, items_, ov);
+    if (photo_add && export_) end_export_render(); // (the frame's own placement and car again)
+    else if (photo_add && ss) end_ss_render();
+    else if (photo_add) end_photo_render();   // (the paused moment again)
+    if (photo_save_ && photo_ && view_->accumulated() >= race::kPhotoSamples) save_photo(app); // (the mean just drawn)
     remove_wet_road(wet_items); // (the wet road's frame items belong to this view only)
     hitch::draw_ms = double(SDL_GetTicksNS() - h_c1) / 1e6;
     hitch::meshes = view_->stats().meshes_drawn;
-    if (!replaying_ && !race_preview_ && camera_.shows_mirror() && (!split || horizontal))
+    if (ss && photo_add && !ss_more(hitch::env_ms + hitch::collect_ms + hitch::draw_ms)) break; // (its count drawn)
+    // (The export's frame built, or none being built: the next waits for the replay's step.)
+    if (!(export_ || ss) || !photo_add || (export_ && (export_->advance || export_->failed))) break;
+    } // (the passes)
+    if (!replaying_ && !demo_replay() && !race_preview_ && camera_.shows_mirror() && (!split || horizontal)) // (no mirror in a replay's or demonstration's driver's view)
         draw_mirror(app, ui, rect, o, false, split);
     if (split) {
         if (!view2_) view2_ = std::make_unique<render::View3D>(*app.gpu());
         render::Vec3 eye2 = camera2_.eye();
-        const WheelView wv2{camera2_.view(), camera2_.projection(rect2.w / rect2.h), eye2, false, wheel_env_};
+        const WheelView wv2{camera2_.view(), camera2_.projection(rect2.w / rect2.h), eye2, false, wheel_env_, rect2.h / H};
         wheel_view_ = &wv2;
         collect_items(eye2, cam_right(camera2_), true, !camera2_.hides_car() && !camera2_.body_blocks_view(), // in-car: own car not drawn
                       smoke_view(camera2_, rect2.w / rect2.h * CameraRig::kPixelAspect, camera2_.fovy()), ItemsView::Split,
                       1);
         wheel_view_ = nullptr;
-        render::DrawOptions o2 = o;
+        // Player 2's own map around player 2's car (GT3's vf48 builds one per half).
+        render::DrawOptions o_p2 = o;
+        if (update_env_cube(true)) o_p2.env_cube = view2_->env_cube(), o_p2.env_gt3_lookup = env_gt3_scene_;
+        render::DrawOptions o2 = o_p2;
         add_screen_passes(o2, rect2, camera2_, sun_visibility(eye2, camera2_.fovy(), rect2.h), true, true, nullptr);
         o2.guard_near = camera2_.gt3_near();
         view2_->draw(ui.renderer(), rect2, camera2_.view(), camera2_.projection(rect2.w / rect2.h), eye2, items_, o2);
         if (horizontal && !replaying_ && camera2_.shows_mirror())
-            draw_mirror(app, ui, rect2, o, true, true);
+            draw_mirror(app, ui, rect2, o_p2, true, true);
     }
     } // (the flat views)
     if (preset_.gpusync) SDL_WaitForGPUIdle(app.gpu()->device()); // measure: CPU + GPU time of the 3D pass
     double draw_ms = double(SDL_GetPerformanceCounter() - t0) * 1000.0 / double(SDL_GetPerformanceFrequency());
     if (!paused_ && frame_ms_ > 0) perf_.add(frame_ms_, draw_ms);
     log_perf(false);
+    // The race's first frame: the 3D view's size in pixels, and the display settings it is drawn
+    // with when they changed since the last "Display:" line (a resized window, Super Sampled PS2).
+    if (!view_logged_ && view_ && view_->pixel_width() > 0) {
+        view_logged_ = true;
+        LOG_INFO("Race: 3D view %dx%d pixels", view_->pixel_width(), view_->pixel_height());
+        app.log_display();
+    }
 
     if (logger_mode_) { // the Analyzer over the replay (or its graph over everything)
         SDL_FRect dst = original_res_ ? frame_rect_ : menu_dst;
+        const float k = dst.h / 448.0f;
         if (analyzer_.view() == Analyzer::View::Graph) {
             ui.fill(0, 0, W, H, Color{0, 0, 0, 255});
-        } else { // the bottom band (bg 0..212, indicator_back 0..148) across a wide screen too
-            float k = dst.h / 448.0f;
+        } else if (analyzer_.has_band()) { // the bottom band (bg 0..212, indicator_back 0..148) across a wide screen too
+            draw_logger_display(app, ui);
             ui.fill(0, dst.y + dst.h - 212 * k, W, 64 * k, Color{51, 51, 51, 255});
             ui.fill(0, dst.y + dst.h - 148 * k, W, 148 * k, Color{0, 0, 0, 255});
+        } else {
+            // Gran Turismo Concept's page has no band: the race's view ends 13 + 256 lines down (0x159A98's viewport), the
+            // frame below it stays clear, the logger display is drawn over it and the page's windows over that.
+            ui.fill(0, dst.y + 269 * k, W, H - (dst.y + 269 * k), Color{0, 0, 0, 255});
+            draw_logger_display(app, ui);
         }
         analyzer_.draw(ui.renderer(), dst);
         return;
     }
-    if (replaying_ && split) {
+    if (photo_ || export_) {
+        // Photo mode: the picture alone (render_photo's legend below).
+    } else if (replaying_ && split) {
         // 2P replays: both halves, no HUD and no mark (the captures).
     } else if (((replaying_ && preset_.hud) || attract_ || demo_replay()) && !split) {
         // Replays and the attract demo (presentation §G): the mark on its timer, in replays only
@@ -927,6 +1191,28 @@ void RaceScreen::render_drive(App& app, Ui& ui) {
                           ds.meshes_drawn + ds.meshes_culled, ds.triangles / 1000, vehicle_->backend_name(),
                           track_->backend_name());
             ui.text(10, 52, line, Color{200, 205, 215, 200});
+        }
+    }
+    // A pod race's disqualification (the pod display's examination message, SimpleExamMessages: the disc's
+    // RACEDISPLAY_Disqualification fading in and out, ConceptExamMessage): over the whole race with one player, in each
+    // disqualified player's half with two (held there; the race ends once both are).
+    // The game's wide mode (the text's 0.75 x scale): our screen wider than 4:3, as the HUD's 16:9 rules.
+    if (!replaying_ && preset_.hud && (pod_dq_t_[0] >= 0 || pod_dq_t_[1] >= 0)) {
+        const std::string dq = race_text("RACEDISPLAY_Disqualification", "FAIL", true);
+        const bool wide = W > pic.w + 0.5f;
+        if (!two_player_) {
+            ConceptExamMessage::draw(ui.renderer(), hud_.fonts(), ConceptExamMessage::at(pod_dq_frame(0), false), dq,
+                                     SDL_FRect{0, 0, W, H}, wide);
+        } else if (split) {
+            for (int h = 0; h < 2; ++h) {
+                if (pod_dq_t_[size_t(h)] < 0) continue;
+                const SDL_FRect& hf = h == 0 ? half1 : half2;
+                SDL_Rect clip{int(hf.x), int(hf.y), int(hf.w), int(hf.h)};
+                SDL_SetRenderClipRect(ui.renderer(), &clip);
+                ConceptExamMessage::draw(ui.renderer(), hud_.fonts(), ConceptExamMessage::at(pod_dq_frame(h), true), dq,
+                                         hf, wide);
+                SDL_SetRenderClipRect(ui.renderer(), nullptr);
+            }
         }
     }
     // Results overlay over the running race after the finish.
@@ -975,14 +1261,14 @@ void RaceScreen::render_drive(App& app, Ui& ui) {
                 bool failed = license_.state() == LicenseRun::State::Failed;
                 license_overlay_.draw_fail(ui.renderer(), hud_.fonts(), f,
                                            race_text(failed ? "RACEDISPLAY_ExamFail" : "RACEDISPLAY_ExamTimeOver",
-                                                     failed ? "FAIL" : "TIME EXPIRED"),
+                                                     failed ? "FAIL" : "TIME EXPIRED", true),
                                            failed ? -1.0 : license_.time(), full);
             }
         } else if (!preset_.hud) {
             // Display off (hud=0): no time-trial FAIL / record overlays over the scene.
         } else if (tt_failed_) {
             license_overlay_.draw_fail(ui.renderer(), hud_.fonts(), result_frame(),
-                                       race_text("RACEDISPLAY_TimeTrialFail", "FAIL"), -1.0,
+                                       race_text("RACEDISPLAY_TimeTrialFail", "FAIL", true), -1.0,
                                        SDL_FRect{0, 0, W, H});
         } else {
             // Time trials: the best lap; machine tests: the time to the mark or the top speed.
@@ -998,17 +1284,20 @@ void RaceScreen::render_drive(App& app, Ui& ui) {
     } else if (finished2_ && two_player_ && !replaying_) {
         results_.draw(ui.renderer(), hud_.fonts(), result_rows(), finish_wait_, menu_dst);
     }
-    if (exit_transition_ > kExitHold) { // the accumulated grey wash of the delayed fade-out (presentation §C1)
+    if (exit_transition_ > kExitHold) { // the delayed fade-out's wash, black on its last frame (presentation §C1)
         const SDL_FColor w = menu::flow::ScreenTransition::delay_fadeout_cover(exit_transition_);
         const u8 g = u8(std::lround(255.0f * w.r));
         ui.fill(0, 0, W, H, Color{g, g, g, u8(255 * w.a)});
     }
-    if (toast_time_ > 0) {
+    if (toast_time_ > 0) { // (photo mode's too: its file is the 3D picture alone)
         float w = std::ceil(Ui::text_width(toast_)) + 16;
         ui.fill(W / 2 - w / 2, 80, w, 18, Color{0, 0, 0, 170});
         ui.text(W / 2 - w / 2 + 8, 85, toast_, colors::kText);
     }
-    if (paused_) render_pause(ui);
+    if (export_) render_export(ui);
+    else if (export_setup_) render_export_setup(ui);
+    else if (photo_) render_photo(ui);
+    else if (paused_) render_pause(ui);
     else if (song_shown_ > 0) draw_song(ui, false);
     if (editor_) editor_->draw(ui, editor_scene());
 }
@@ -1019,11 +1308,14 @@ size_t RaceScreen::add_wet_road(const render::Vec3& eye, const render::Mat4& vie
                                 const render::Frustum& fr, const render::DrawOptions& o) {
     wet_items_.clear();
     std::vector<WetRoad::Car> cars;
+    CarLook mirrored;
+    mirrored.nearest = all_nearest_;
+    mirrored.lod = 2; // (GT3's, at any size)
     auto add = [&](const CarVisual* v, const sim::VehicleState& s, const sim::VehicleSetup& su, size_t idx) {
         if (!v) return;
         render::Mat4 mir;
         if (!CarVisual::road_mirror(s, mir)) return;
-        if (wet_.params().cars) v->add_mirror_items(wet_items_, s, su, eye);
+        if (wet_.params().cars) v->add_mirror_items(wet_items_, s, su, eye, mirrored);
         if (!v->lamps().empty()) cars.push_back({&v->lamps(), v->body_matrix(s, su), mir, brake_lamps_.factor(idx), brake_lamps_.now(idx)});
     };
     add(car_visual_.get(), render_state_, vehicle_->setup(), 0);
@@ -1032,7 +1324,7 @@ size_t RaceScreen::add_wet_road(const render::Vec3& eye, const render::Mat4& vie
     if (const RaceField* f = exact_field())
         for (int i = 0; i < f->opponents() && size_t(i) < opp_visuals_.size(); ++i)
             if (opp_visuals_[size_t(i)])
-                add(opp_visuals_[size_t(i)].get(), interpolate(f->opponent_prev_state(i), f->opponent_state(i), step_.alpha()),
+                add(opp_visuals_[size_t(i)].get(), opponent_view_state(i),
                     f->opponent_setup(i), 2 + size_t(i));
     wet_.add_buffer_items(wet_items_, view, eye, cars);
     SDL_GPUTexture* t = wet_.render(*view_, view, proj, eye, wet_items_, o);
@@ -1059,7 +1351,7 @@ RaceScreen::GlowCars RaceScreen::glow_cars(bool player, bool second, int hidden_
     if (const RaceField* f = exact_field())
         for (int i = 0; i < f->opponents() && size_t(i) < opp_visuals_.size(); ++i)
             if (opp_visuals_[size_t(i)] && i != hidden_opponent)
-                add(opp_visuals_[size_t(i)].get(), interpolate(f->opponent_prev_state(i), f->opponent_state(i), step_.alpha()),
+                add(opp_visuals_[size_t(i)].get(), opponent_view_state(i),
                     f->opponent_setup(i), 2 + size_t(i));
     return out;
 }
@@ -1068,6 +1360,36 @@ bool RaceScreen::glow_blocked(const GlowCars& cars, const render::Vec3& a, const
     for (const auto& [body, to_body] : cars.bodies)
         if (body->segment_blocked(to_body.transform_point(a), to_body.transform_point(b))) return true;
     return course_scene_ && course_scene_->occluder().segment_blocked(a, b);
+}
+
+// The Analyzer's REPLAY: the logger display (racedetail mode LOGGER) over the race's cars, as the race draws it while the
+// data logger plays (race info + 0x70). Gran Turismo 3 (RaceSolitaire::vf46, 0x187D30): the display twice, track A's car
+// (car 0) on the whole frame and track B's (car 1, when there is one) 560 to the right; Gran Turismo Concept
+// (RaceSolitaire::vf47): track A's car alone, its rows under the Analyzer's page.
+void RaceScreen::draw_logger_display(App& app, Ui& ui) {
+    const UiRect pic = ui.picture43();
+    const SDL_FRect frame = original_res_ ? frame_rect_ : SDL_FRect{pic.x, pic.y, pic.w, pic.h};
+    const bool concept_disc = app.vfs() && app.vfs()->region().game == GameKind::Concept;
+    const HudData base = hud_data(0);
+    for (int car = 0; car < (concept_disc ? 1 : 2); ++car) {
+        HudData d = base;
+        d.four_three = true;
+        d.hint_gear = -1;
+        race::CarDisplay c;
+        const RaceField* f = exact_field();
+        if (f && race::exact_car_display(*f, car, frame_alpha(), c)) {
+            d.speed_kmh = c.speed_kmh, d.rpm = c.rpm, d.gear = c.gear;
+            d.rev_limit_rpm = c.rev_limit_rpm, d.shift_rpm = c.shift_rpm;
+            d.steer = c.steer, d.throttle = c.throttle, d.brake = c.brake;
+            d.hybrid = c.hybrid, d.hybrid_level = c.hybrid_level, d.hybrid_charging = c.hybrid_charging;
+        } else if (car > 0) {
+            continue; // (no track B: the display's second car is none)
+        }
+        float(&prev)[2] = logger_pedals_[car];
+        d.throttle_prev = prev[0], d.brake_prev = prev[1];
+        prev[0] = d.throttle, prev[1] = d.brake;
+        hud_.draw_logger(ui.renderer(), d, car == 0 ? 0.0f : 560.0f, &frame);
+    }
 }
 
 } // namespace gt3r::race_screen

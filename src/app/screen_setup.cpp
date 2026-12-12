@@ -207,8 +207,8 @@ public:
             }
         }
         if (!touch)
-            ui.footer(kCanQuit ? "Up/Down: select    Cross/Enter: choose    Triangle/Esc: quit"
-                               : "Up/Down: select    Cross/Enter: choose");
+            ui.footer(kCanQuit ? "{Up/Down}: select    {Cross}: choose    {Triangle}: quit"
+                               : "{Up/Down}: select    {Cross}: choose");
     }
 
     TouchLayout touch_layout() const override { return TouchLayout::None; } // buttons are tapped directly
@@ -401,7 +401,7 @@ public:
 
         // Grid of tools.
         const float bottom_h = (touch ? 30.0f : 26.0f) + (touch ? 0.0f : 16.0f);
-        list_ = {S.x + 8, y, S.w - 16, ui.height() - bottom_h - y - (touch ? ui.height() - S.bottom() : 0) - 4};
+        list_ = {S.x + 8, y, S.w - 16, S.bottom() - bottom_h - y - 4};
         cols_ = std::max(1, int(list_.w / 196));
         cell_h_ = touch ? 34.0f : 20.0f;
         const float cw = std::floor((list_.w - 6) / float(cols_));
@@ -452,8 +452,8 @@ public:
                 status = more;
         ui.text(S.x + 12, by + 16, status, colors::kDim);
         if (!touch)
-            ui.footer(developer_ ? "Arrows: select    Cross/Enter: open    Triangle/Esc: back"
-                                 : "Arrows: select    Cross/Enter: open    Triangle/Esc: quit");
+            ui.footer(developer_ ? "{Arrows}: select    {Cross}: open    {Triangle}: back"
+                                 : "{Arrows}: select    {Cross}: open    {Triangle}: quit");
     }
 
     TouchLayout touch_layout() const override { return TouchLayout::None; }

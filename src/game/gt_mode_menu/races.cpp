@@ -29,6 +29,8 @@ std::string prize_reason(const std::string& set) {
     if (set == "achieve_complete") return "achieve100";
     if (set.rfind("gtmode_", 0) == 0) return set;
     if (set.rfind("E", 0) == 0) return "enduro_win";
+    // A mod event's one-race roulette (its race code; gt_mode.cpp GtData::load): the race won.
+    if (!set.empty() && set[0] == data::kModEventPrefix && set.compare(set.size() - 5, 5, "_0500") != 0) return "solo_race_clear";
     if (set.size() > 5 && set.compare(set.size() - 5, 5, "_0000") == 0) return "solo_race_clear";
     return "championship_win";
 }
@@ -79,11 +81,18 @@ void prepare_request(GameRequest& r) {
             r.champ_rounds = int(ch.races.size());
             r.champ_last = r.champ_round == r.champ_rounds;
             r.champ_points = ch.points;
+            r.champ_table = gt.points_table(r.race_code);
         } else {
             r.race_code = s->race_code;
-            r.opponents = gt.pick_opponents(r.race_code, race_info_random(), &r.opponent_paints);
+            r.opponents = gt.pick_opponents(r.race_code, r.mode, race_info_random(), &r.opponent_paints);
         }
         r.event = r.race_code;
+        // A mod event race's own grid (data::ModEventRace::grid, place): its cars as listed, the player on its place.
+        if (const data::ModEvent* me = gt.db().mod_event(r.race_code))
+            if (const data::ModEventRace* mr = me->race_of(r.race_code)) {
+                r.listed_grid = mr->grid == 1;
+                r.player_slot = mr->place > 0 ? std::min(mr->place - 1, int(r.opponents.size())) : -1;
+            }
         fill_car(r, gt);
         fill_condition(r, gt, gt.state().ride_car());
     } else if (r.mode == "go_license") {
@@ -103,6 +112,12 @@ void prepare_request(GameRequest& r) {
     } else if (r.mode == "go_preview") {
         r.race_code = s->race_code;
         r.event = s->race_code;
+    }
+    if (r.mode == "go_race" || r.mode == "go_preview") { // (ours) the game's Expert mode rules, as the race is entered
+        const ExpertRules x = active_expert_rules(gt.state());
+        r.expert_laps_x = x.laps_x, r.expert_wear_x = x.wear_x, r.expert_opponents = x.opponents;
+        r.expert_catch_up = x.catch_up;
+        r.expert_shuffle_grid = x.shuffle_grid;
     }
     ms.last_request = r;
 }
@@ -176,7 +191,7 @@ std::vector<std::string> on_result(const GameResult& r) {
     // nothing is recorded from the result.)
     // Endings (gt_mode §10), checked whenever the result opened the prize-car check (a race
     // won, a championship won on points whatever its last round's place, a licence all gold;
-    // after the car_get check): Beginner league complete -> the short ending, then
+    // fn_0013F508 after the car_get check): Beginner league complete -> the short ending, then
     // Amateur or Professional complete -> the long ending, each once; both can play.
     if (a.prize_check) {
         GameState& st = gt.state();

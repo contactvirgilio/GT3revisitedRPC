@@ -1,7 +1,7 @@
 // VR headsets (docs/dev/VR.md): the race in stereo while driving. The headset's seated space
 // (origin at the player's head, -z ahead) is placed in the world at the view's eye point: in
 // the in-car views at the car's camera point 0 ([vr] seat_side, seat_forward, seat_height from there),
-// turning with the car (or with its heading only, [vr] level_horizon); in the chase views at
+// turning with the car ([vr] body_roll: with that share of its roll; level_horizon: with its heading only); in the chase views at
 // the chase camera, level, turning with its lagged heading; in the player's own cameras at
 // the camera's eye, facing its heading (CameraRig::custom_seat). Each eye is that placement
 // times the eye's tracked pose. Replays, the pre-race shot, 2P split screen, the camera editor
@@ -37,10 +37,16 @@ render::Mat4 RaceScreen::vr_base(const xr::Settings& st) const {
         const bool seat = c->mount == CustomCamera::Mount::Incar;
         return camera_.custom_seat(st.level_horizon, seat ? render::Vec3{0, st.seat_height, -st.seat_forward} : render::Vec3{});
     }
-    if (camera_.car_mounted()) { // the car's full attitude or its heading, the seat moved within the car
+    if (camera_.car_mounted()) { // the car's attitude ([vr] body_roll's share of its roll) or its heading, the seat moved within the car
         const sim::Vec3 f = rotate(q, {0, 0, -1});
-        const render::Mat4 car = st.level_horizon ? render::rotate_y(std::atan2(-f.x, -f.z))
-                                                  : render::rotate_quat(q.w, q.x, q.y, q.z);
+        render::Mat4 car = render::rotate_y(std::atan2(-f.x, -f.z));
+        if (!st.level_horizon) {
+            const sim::Vec3 up = rotate(q, {0, 1, 0});
+            const render::Vec3 fw{f.x, f.y, f.z};
+            const render::Vec3 u = race::roll_share_up(fw, {up.x, up.y, up.z}, st.body_roll);
+            const render::Vec3 r = render::normalize(render::cross(fw, u));
+            car = render::Mat4::from({r.x, r.y, r.z, 0, u.x, u.y, u.z, 0, -fw.x, -fw.y, -fw.z, 0, 0, 0, 0, 1});
+        }
         const render::Mat4 seat = render::translate(eye) * car * render::translate(st.seat(driver_side_));
         return camera_.look_back() ? seat * render::rotate_y(kPi) : seat;
     }
@@ -59,7 +65,8 @@ void RaceScreen::render_vr_eyes(App& app, Ui& ui, const render::DrawOptions& o) 
     // The items once for both eyes, from the head. The own car as the flat view has it (a custom
     // camera's fades out while it would block the view); [vr] car_body = on draws its body round
     // a view on the car that leaves it out. Round the driver's seat (that body, and a custom
-    // in-car camera's own) it is drawn from inside: its bonnet, not its roof and windows.
+    // in-car camera's own) it is drawn from inside: its bonnet, not its roof and windows; and,
+    // with [vr] car_windows = clear, without its glass (~90 % dark: it hid the road, issue 320).
     const render::Mat4 head = base * x.head().matrix();
     const render::Vec3 head_pos = head.transform_point({0, 0, 0});
     const sim::Vec3 right{head.at(0, 0), head.at(1, 0), head.at(2, 0)};
@@ -77,8 +84,8 @@ void RaceScreen::render_vr_eyes(App& app, Ui& ui, const render::DrawOptions& o) 
     collect_items(head_pos, right, shown || cabin, true, sv);
     spark_pass_ = false;
     for (size_t i = player_items_[0]; i < player_items_[1]; ++i) {
-        if (inside) items_[i].single_sided = true;
-        if (!cabin && car_fade < 1) items_[i].alpha = std::min(items_[i].alpha, car_fade); // (translucent, as the ghost car is)
+        if (inside) items_[i].single_sided = true, items_[i].hide_glass = st.clear_windows;
+        if (!cabin && car_fade < 1) items_[i].alpha = std::min(items_[i].alpha, car_fade); // (translucent)
     }
     const float fovy = std::atan(e0.tan_up) - std::atan(e0.tan_down);
     const float sun_v = sun_visibility(head_pos, fovy, float(e0.height));
@@ -123,7 +130,7 @@ void RaceScreen::render_vr_eyes(App& app, Ui& ui, const render::DrawOptions& o) 
         sun_.draw(r, full, view, fr, sun_v);
         lamps_.draw(r, full, view, eye, fr, occl);
         if (car_lamps_.active()) car_lamps_.draw(r, full, view, eye, fr, glow.lamps, occl);
-        if (exit_transition_ > kExitHold) { // the race -> menu grey wash, over the whole view (presentation §C1)
+        if (exit_transition_ > kExitHold) { // the race -> menu fade-out, over the whole view (presentation §C1)
             const SDL_FColor w = menu::flow::ScreenTransition::delay_fadeout_cover(exit_transition_);
             SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
             SDL_SetRenderDrawColorFloat(r, w.r, w.g, w.b, w.a);
